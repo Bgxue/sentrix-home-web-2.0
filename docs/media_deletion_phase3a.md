@@ -4,7 +4,7 @@
 
 ## 1. 数据库结构
 
-新增迁移 `0029_media_deletion_plans.sql`，在第二阶段 `0028` 后应用。
+新增迁移 `0035_media_deletion_plans.sql`，在第二阶段 `0028` 后应用。
 
 ### media_tombstones
 
@@ -192,7 +192,7 @@ GET /api/v1/media-deletions/{deletion_id}/plan?scope_id=s&version=1
 
 - `apps/api/src/sentrix/application/media/analyze_deletion.py`：纯依赖分析、类型化证据、归属和不确定性。
 - `apps/api/src/sentrix/infrastructure/persistence/repositories/deletion_plans.py`：原表快照、版本化计划、外部盘点与恢复。
-- `apps/api/src/sentrix/infrastructure/persistence/migrations/0029_media_deletion_plans.sql`：计划、墓碑、回填和持久拒写基础设施。
+- `apps/api/src/sentrix/infrastructure/persistence/migrations/0035_media_deletion_plans.sql`：计划、墓碑、回填和持久拒写基础设施。
 - `apps/api/tests/integration/test_media_deletion_plans.py`：3A测试。
 - `docs/media_deletion_phase3a.md`：本说明。
 

@@ -6,7 +6,7 @@
 
 `AssetStatus` 仍为 queued/processing/processed/failed。导入队列、ImportAlbum处理、视频重用判断、状态更新和API序列化均使用该枚举，因此没有复用它表达删除。
 
-新增迁移 `0028_media_deletion.sql`：
+新增迁移 `0034_media_deletion.sql`：
 
 - assets.deletion_state：active / isolated，默认active。
 - assets.deletion_generation：默认0；隔离事务加1。阶段2不提供取消隔离或复用原资产ID的接口。触发器禁止回到active、回退版本或覆盖已隔离资产身份。active代次恒为0，因此旧推理快照无法在隔离后的代次提交。
@@ -118,7 +118,7 @@ GET /api/v1/media-deletions/{deletion_id}?scope_id=album1
 - `apps/api/src/sentrix/infrastructure/media/video_transcode.py`
 - `apps/api/src/sentrix/infrastructure/persistence/database.py`
 - `apps/api/src/sentrix/infrastructure/persistence/media_barrier.py`
-- `apps/api/src/sentrix/infrastructure/persistence/migrations/0028_media_deletion.sql`
+- `apps/api/src/sentrix/infrastructure/persistence/migrations/0034_media_deletion.sql`
 - `apps/api/src/sentrix/infrastructure/persistence/repositories/appearance.py`
 - `apps/api/src/sentrix/infrastructure/persistence/repositories/assets.py`
 - `apps/api/src/sentrix/infrastructure/persistence/repositories/audio.py`

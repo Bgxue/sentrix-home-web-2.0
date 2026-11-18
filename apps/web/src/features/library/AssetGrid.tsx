@@ -58,6 +58,7 @@ export function AssetGrid({
   deletion?: { onAccepted: (assetId: string) => void };
   onOpen?: (asset: AssetSummary) => void;
   onMediaError?: (asset: AssetSummary) => void;
+  onDeleted?: (assetId: string, warnings: string[]) => void;
 }) {
   const [selected, setSelected] = useState<{ asset: AssetDetailResponse; confirmDeletion: boolean } | null>(null);
   const openRequest = useRef(0);

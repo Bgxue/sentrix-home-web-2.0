@@ -27,6 +27,7 @@ from sentrix.api.deps import internal_call_guard
 from sentrix.api.errors import domain_error_handler
 from sentrix.api.routes import (
     assistant,
+    corrections,
     deletions,
     diagnostics,
     facts,
@@ -43,11 +44,13 @@ from sentrix.api.routes import (
     relationships,
     search,
     spaces,
+    speech,
     timeline,
     videos,
 )
 from sentrix.bootstrap.container import Container
 from sentrix.config import Settings, load_settings
+from sentrix.domain.assistant.ports import SpeechUnavailable
 from sentrix.domain.errors import DomainError
 from sentrix.infrastructure.thread_limits import apply_process_thread_limits
 
@@ -164,6 +167,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         executor.start()
     try:
         container: Container = app.state.container
+        try:
+            await run_in_threadpool(container.speech_recognizer.load)
+        except SpeechUnavailable as exc:
+            log.warning("助手语音不可用: %s", exc)
         from sentrix.api.routes.media import recover_video_jobs
 
         recover_video_jobs(container)
@@ -180,6 +187,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             log.warning("体验实例嵌入依赖暂不可用，将自动重试: %s", smoke_error)
         yield
     finally:
+        await run_in_threadpool(app.state.container.speech_recognizer.close)
         for executor in executors:
             executor.stop()
 
@@ -212,12 +220,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     v1 = APIRouter(prefix="/api/v1", dependencies=[Depends(internal_call_guard)])
     v1.include_router(health.router)
+    v1.include_router(corrections.router)
     v1.include_router(media.router)
     v1.include_router(deletions.router)
     v1.include_router(import_jobs.router)
     v1.include_router(internal.router)
     v1.include_router(search.router)
     v1.include_router(assistant.router)
+    v1.include_router(speech.router)
     v1.include_router(diagnostics.router)
     v1.include_router(timeline.router)
     v1.include_router(memories.router)

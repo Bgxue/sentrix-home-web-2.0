@@ -74,7 +74,7 @@ def integrity(db):
         assert not c.execute("PRAGMA foreign_key_check").fetchall()
         assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         versions = {r[0] for r in c.execute("SELECT version FROM schema_migrations")}
-        assert {f"{n:04d}" for n in range(28, 33)} <= versions
+        assert {f"{n:04d}" for n in range(34, 39)} <= versions
 
 
 def snapshot(db, index, root):

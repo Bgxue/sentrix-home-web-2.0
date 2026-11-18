@@ -13,6 +13,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AssetMemoryCorrection } from "../../shared/components/MemoryCorrection";
 
 import {
   assetFileUrl,
@@ -82,6 +83,7 @@ export interface AssetDetailProps {
   initialTimeSec?: number | null;
   /** 调用方已经有 Observation 时直接传入（实体详情 / 实体组详情）。 */
   observations?: readonly ObservationPayload[];
+  onDeleted?: (assetId: string, warnings: string[]) => void;
 }
 
 export function AssetDetail({
@@ -120,6 +122,7 @@ export function AssetDetail({
   }
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
 
   useEffect(() => {
     if (asset.media_type !== "video") return;
@@ -241,7 +244,9 @@ export function AssetDetail({
           }}
         />
       ) : null}
-      <dl>
+      <div className="asset-detail-info">
+      <AssetMemoryCorrection assetId={asset.id} />
+      <dl className="asset-detail-metadata">
         <dt>类型</dt><dd>{MEDIA_LABEL[asset.media_type] ?? "资料"}</dd>
         <dt>拍摄时间</dt><dd>{asset.captured_at ?? "未标注"}</dd>
         <dt>地点</dt>
@@ -261,6 +266,7 @@ export function AssetDetail({
         <dt>原始文件</dt>
         <dd><a href={assetFileUrl(asset.id)} target="_blank" rel="noreferrer">打开原文件</a></dd>
       </dl>
+      </div>
       {canDelete && !confirming && (
         <section className="asset-delete" aria-label="删除资料">
           <button type="button" className="asset-delete-danger" onClick={() => {

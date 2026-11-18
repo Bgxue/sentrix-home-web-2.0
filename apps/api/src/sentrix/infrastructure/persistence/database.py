@@ -277,10 +277,98 @@ class Database:
         connection.isolation_level = None  # 关掉 sqlite3 的隐式事务，边界由本函数管
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if script.name == "0031_import_control.sql" and Database._column_exists(
+                connection, "import_jobs", "cancel_requested"
+            ):
+                connection.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)", (version,))
+                connection.execute("COMMIT")
+                return False
             done = connection.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
             ).fetchone()
             record_version = version
+            # Both branches shipped the same numeric ledger markers with distinct
+            # schemas. Inspect each feature before applying the merged migration.
+            merged_features = {
+                "0028_media_deletion_history.sql": ("media_cleanup_jobs", "deleted_at"),
+                "0029_memory_corrections.sql": ("memory_corrections", None),
+                "0030_result_set_graph_provenance.sql": ("agent_result_sets", "graph_provenance_json"),
+                "0034_media_deletion.sql": ("media_deletions", None),
+                "0035_media_deletion_plans.sql": ("media_deletion_plans", None),
+                "0036_media_reconciliation.sql": ("media_reconciliations", None),
+                "0037_media_cleanup.sql": ("media_cleanups", None),
+                "0038_media_rebuild.sql": ("media_rebuild_jobs", None),
+                "0039_library_deletion.sql": ("media_deletions", "library_state"),
+            }
+            if script.name in merged_features:
+                table, column = merged_features[script.name]
+                exists = (
+                    Database._column_exists(connection, table, column)
+                    if column
+                    else Database._table_exists(connection, table)
+                )
+                if exists:
+                    inserted = connection.execute(
+                        "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)", (version,)
+                    ).rowcount
+                    connection.execute("COMMIT")
+                    return bool(inserted)
+                if done is not None:
+                    done = None
+                    record_version = script.stem
+            # A prior database can contain the numeric 0020 marker while
+            # agent_result_sets still lacks the attempt ownership columns.
+            # Validate the schema as well as the ledger and repair idempotently.
+            if script.name == "0020_result_set_attempts.sql":
+                table_exists = Database._table_exists(connection, "agent_result_sets")
+                has_turn_id = table_exists and Database._column_exists(
+                    connection, "agent_result_sets", "turn_id"
+                )
+                has_attempt_no = table_exists and Database._column_exists(
+                    connection, "agent_result_sets", "attempt_no"
+                )
+                index_exists = (
+                    connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_agent_result_sets_turn'"
+                    ).fetchone()
+                    is not None
+                )
+                if not has_turn_id:
+                    connection.execute(
+                        "ALTER TABLE agent_result_sets ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''"
+                    )
+                if not has_attempt_no:
+                    connection.execute(
+                        "ALTER TABLE agent_result_sets ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 0"
+                    )
+                if not index_exists:
+                    connection.execute(
+                        "CREATE INDEX idx_agent_result_sets_turn ON agent_result_sets(turn_id, attempt_no)"
+                    )
+                if done is None:
+                    connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                elif not (has_turn_id and has_attempt_no and index_exists):
+                    connection.execute(
+                        "INSERT INTO schema_migrations (version) VALUES (?)",
+                        ("0020_result_set_attempts_schema",),
+                    )
+                connection.execute("COMMIT")
+                return not (done is not None and has_turn_id and has_attempt_no and index_exists)
+            # Two published hpq-only migrations used the same numeric revisions as
+            # newer main migrations. If the old revision is recorded but the main
+            # column is absent, apply the main migration under a unique ledger key.
+            if (
+                done is not None
+                and script.name == "0021_postprocess_backoff.sql"
+                and not Database._column_exists(connection, "scope_postprocess", "next_attempt_at")
+            ):
+                done, record_version = None, "0021_postprocess_backoff"
+            if (
+                done is not None
+                and script.name == "0022_turn_failure_count.sql"
+                and not Database._column_exists(connection, "agent_turns", "failure_count")
+            ):
+                done, record_version = None, "0022_turn_failure_count"
             # 本分支与 main 在 0015–0018 使用了不同的迁移编号。main 的数据库里
             # 同名版本号已经被别的迁移占用，但本分支的表/列还没建：不能跳过，也
             # 不能覆盖原版本号，只能执行后用带后缀的版本记录。
@@ -308,12 +396,6 @@ class Database:
                 and not Database._table_exists(connection, "memory_rotation_sequences")
             ):
                 done, record_version = None, "0018_memory_rotation"
-            if (
-                done is not None
-                and script.name == "0019_import_control.sql"
-                and not Database._column_exists(connection, "import_jobs", "cancel_requested")
-            ):
-                done, record_version = None, "0019_import_control"
             if done is not None and script.name == "0015_text_vectors.sql":
                 text_table = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_vectors'"
@@ -380,6 +462,26 @@ class Database:
             if done is not None:
                 connection.execute("COMMIT")
                 return False
+            if script.name == "0028_media_deletion_history.sql":
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(media_cleanup_jobs)")}
+                if {"scope_id", "file_name", "media_type", "deleted_at"} <= columns:
+                    connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                    connection.execute("COMMIT")
+                    return True
+            if script.name == "0029_memory_corrections.sql":
+                entity_columns = {row[1] for row in connection.execute("PRAGMA table_info(entities)")}
+                if Database._table_exists(connection, "memory_corrections") and "revision" in entity_columns:
+                    connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                    connection.execute("COMMIT")
+                    return True
+            if script.name == "0030_result_set_graph_provenance.sql":
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(agent_result_sets)")}
+                if "graph_provenance_json" in columns:
+                    # Mac legacy databases gained this column before the
+                    # versioned migration. Record it without running ALTER twice.
+                    connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                    connection.execute("COMMIT")
+                    return True
             for statement in _statements(script.read_text(encoding="utf-8")):
                 connection.execute(statement)
             connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (record_version,))

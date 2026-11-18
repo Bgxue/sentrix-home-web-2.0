@@ -10,7 +10,7 @@
 
 | 文件（相对仓库根目录） | 本阶段职责 |
 |---|---|
-| `apps/api/src/sentrix/infrastructure/persistence/migrations/0030_media_reconciliation.sql` | 新增5张元数据表，事务权限保护、旧结果拒写、有效性视图、历史结果失效 |
+| `apps/api/src/sentrix/infrastructure/persistence/migrations/0036_media_reconciliation.sql` | 新增5张元数据表，事务权限保护、旧结果拒写、有效性视图、历史结果失效 |
 | `apps/api/src/sentrix/application/media/withdraw_evidence.py` | 类型化证据解析、精确撤销、保留其他任务的证据、不可判定依赖保护 |
 | `apps/api/src/sentrix/infrastructure/persistence/reconciliation_support.py` | 有效性登记与代次、基于有效人脸的代表和原型重算 |
 | `apps/api/src/sentrix/infrastructure/persistence/repositories/reconciliations.py` | 执行校验、计划换版、撤证审计、四步骤事务、恢复与幂等 |
@@ -40,7 +40,7 @@
 
 ## 2. 数据库迁移
 
-`0030_media_reconciliation.sql` 在0028、0029之后应用。现有业务表不增加列，不改变 assets.status/deletion_state 和总删除任务的状态语义。
+`0036_media_reconciliation.sql` 在0028、0029之后应用。现有业务表不增加列，不改变 assets.status/deletion_state 和总删除任务的状态语义。
 
 | 新表 | 键与主要字段 | 用途 |
 |---|---|---|

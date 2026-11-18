@@ -659,7 +659,7 @@ def test_tombstones_backfill_existing_phase2_without_business_modifications(tmp_
     phase2.mkdir()
     current = Path(__file__).resolve().parents[2] / "src/sentrix/infrastructure/persistence/migrations"
     for script in current.glob("*.sql"):
-        if script.name < "0029":
+        if script.name < "0035":
             copyfile(script, phase2 / script.name)
     database = Database(tmp_path / "legacy.db", phase2)
     database.migrate()
@@ -669,7 +669,7 @@ def test_tombstones_backfill_existing_phase2_without_business_modifications(tmp_
     with database.connect() as c:
         original = tuple(c.execute("SELECT * FROM assets WHERE id='a'").fetchone())
     upgraded = Database(database.path, current)
-    assert upgraded.migrate() == ["0029", "0030", "0031", "0032", "0033"]
+    assert upgraded.migrate() == ["0035", "0036", "0037", "0038", "0039"]
     with upgraded.connect() as c:
         assert tuple(c.execute("SELECT * FROM assets WHERE id='a'").fetchone()) == original
         assert {(r["kind"], r["object_id"]) for r in c.execute("SELECT * FROM media_tombstones")} == {

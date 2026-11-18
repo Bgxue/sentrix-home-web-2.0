@@ -6,7 +6,7 @@
 
 | 文件或模块 | 改动 |
 | --- | --- |
-| `infrastructure/persistence/migrations/0032_media_rebuild.sql` | 建立生命周期、相册代次、任务和删除关联、推理缓存、处置记录、发布版本及索引清理记录共八张表。回填历史任务状态，将已满足清理条件的任务入队。 |
+| `infrastructure/persistence/migrations/0038_media_rebuild.sql` | 建立生命周期、相册代次、任务和删除关联、推理缓存、处置记录、发布版本及索引清理记录共八张表。回填历史任务状态，将已满足清理条件的任务入队。 |
 | `infrastructure/persistence/repositories/rebuilds.py` | 执行预检、证据取样与重建、原子发布、清理复核及最终完成。 |
 | `infrastructure/media/rebuild_worker.py`、`bootstrap/rebuild_wiring.py`、`main.py` | 挂载服务生命周期中的后台执行器。 |
 | `api/routes/deletions.py`、`repositories/deletions.py` | 提供入队、重试、状态查询及兼容原删除接口的生命周期字段。 |

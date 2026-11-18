@@ -350,7 +350,7 @@ def test_upgrade_live_isolated_ledgers_without_fk_disable(db, tmp_path, index):
     old = tmp_path / "old-migrations"
     old.mkdir()
     for source in db.migrations_dir.glob("*.sql"):
-        if source.name < "0031":
+        if source.name < "0037":
             shutil.copyfile(source, old / source.name)
     prior = Database(tmp_path / "prior.db", old)
     prior.migrate()
@@ -368,7 +368,7 @@ def test_upgrade_live_isolated_ledgers_without_fk_disable(db, tmp_path, index):
     with prior.connect() as c:
         before = {t: [tuple(r) for r in c.execute(f"SELECT * FROM {t}")] for t in names}
     upgraded = Database(prior.path, db.migrations_dir)
-    assert upgraded.migrate() == ["0031", "0032", "0033"]
+    assert upgraded.migrate() == ["0037", "0038", "0039"]
     with upgraded.connect() as c:
         after = {t: [tuple(r) for r in c.execute(f"SELECT * FROM {t}")] for t in names}
         assert all(row[-1] is None for row in after["media_deletions"])
@@ -615,7 +615,7 @@ def test_fresh_question_retrieves_and_delivers_only_healthy_media_after_cleanup(
     run(db, index, prepare(db))
 
     class LiveToolbox(StubToolbox):
-        def execute(self, name, arguments, *, scope_id, now, question=""):
+        def execute(self, name, arguments, *, scope_id, now, question="", graph_enabled=True):
             hits = index.search(space="visual", vector=[1.0, 0.0], limit=10)
             assert [hit.source_id for hit in hits] == ["b"]
             return ToolOutcome(

@@ -6,7 +6,7 @@
 
 | 新增/修改文件 | 职责 |
 |---|---|
-| `apps/api/src/sentrix/infrastructure/persistence/migrations/0031_media_cleanup.sql`（新增） | 删除账本外键迁移、清理执行/资源/检查点表、待清理路径防复用、受控源资产DELETE许可 |
+| `apps/api/src/sentrix/infrastructure/persistence/migrations/0037_media_cleanup.sql`（新增） | 删除账本外键迁移、清理执行/资源/检查点表、待清理路径防复用、受控源资产DELETE许可 |
 | `apps/api/src/sentrix/infrastructure/persistence/repositories/cleanups.py`（新增） | 前置校验、清理清单、动态外键检查、SQLite事务组、Qdrant及文件资源重试、最终一致性检查 |
 | `apps/api/src/sentrix/infrastructure/media/cleanup_files.py`（新增） | 受管根目录、来源与文件身份校验、no-follow目录描述符删除 |
 | `apps/api/src/sentrix/infrastructure/vector/qdrant_index.py` | 单个完整身份点的delete_exact及残留检查；保留原隔离写屏障 |
