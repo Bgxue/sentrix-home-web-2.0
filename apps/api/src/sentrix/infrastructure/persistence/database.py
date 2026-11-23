@@ -8,6 +8,7 @@ inside a transaction, and recorded in ``schema_migrations``.
 
 from __future__ import annotations
 
+import fcntl
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -76,6 +77,12 @@ class Database:
         # 图谱/家庭图谱会在同一线程嵌套读取，因此连接锁必须是可重入的 RLock。
         with _connection_locks_guard:
             self._connect_lock = _connection_locks.setdefault(self.path.resolve(), threading.RLock())
+
+    @contextmanager
+    def advisory_lock(self, purpose: str) -> Iterator[None]:
+        with self.path.resolve().with_suffix(f".{purpose}.lock").open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -225,7 +232,26 @@ class Database:
         scripts = sorted(self.migrations_dir.glob("*.sql"))
         if not scripts:
             raise MigrationError(f"迁移目录里没有任何 .sql: {self.migrations_dir}")
-        versions = [(script.stem.split("_", 1)[0], script) for script in scripts]
+        counts: dict[str, int] = {}
+        for script in scripts:
+            prefix = script.stem.split("_", 1)[0]
+            counts[prefix] = counts.get(prefix, 0) + 1
+        merged_revision_names = {
+            "0034": {"0034_media_deletion.sql", "0034_source_addresses.sql"},
+            "0035": {"0035_media_deletion_plans.sql", "0035_person_name_sync.sql"},
+            "0036": {"0036_media_reconciliation.sql", "0036_person_appearance_jobs.sql"},
+        }
+        for prefix, count in counts.items():
+            names = {script.name for script in scripts if script.stem.split("_", 1)[0] == prefix}
+            if count > 1 and names != merged_revision_names.get(prefix):
+                raise MigrationError("迁移版本号重复")
+        versions = [
+            (
+                script.stem if counts[script.stem.split("_", 1)[0]] > 1 else script.stem.split("_", 1)[0],
+                script,
+            )
+            for script in scripts
+        ]
         if len({version for version, _ in versions}) != len(versions):
             raise MigrationError("迁移版本号重复")
         return versions
@@ -290,7 +316,14 @@ class Database:
             # Both branches shipped the same numeric ledger markers with distinct
             # schemas. Inspect each feature before applying the merged migration.
             merged_features = {
+                "0019_media_cleanup.sql": ("media_cleanup_jobs", "asset_id"),
                 "0028_media_deletion_history.sql": ("media_cleanup_jobs", "deleted_at"),
+                "0031_import_control.sql": ("import_jobs", "cancel_requested"),
+                "0032_text_sources.sql": ("observations", "source_text"),
+                "0033_pipeline_receipts.sql": ("pipeline_receipts", "operation_id"),
+                "0034_source_addresses.sql": ("asset_places", "precise_address"),
+                "0035_person_name_sync.sql": ("memory_corrections", "sync_mode"),
+                "0036_person_appearance_jobs.sql": ("person_appearance_jobs", None),
                 "0029_memory_corrections.sql": ("memory_corrections", None),
                 "0030_result_set_graph_provenance.sql": ("agent_result_sets", "graph_provenance_json"),
                 "0034_media_deletion.sql": ("media_deletions", None),
@@ -396,6 +429,14 @@ class Database:
                 and not Database._table_exists(connection, "memory_rotation_sequences")
             ):
                 done, record_version = None, "0018_memory_rotation"
+            if (
+                done is not None
+                and script.name == "0019_media_cleanup.sql"
+                and not Database._table_exists(connection, "media_cleanup_jobs")
+            ):
+                # Legacy import-control used 0019 for cancel_requested. Preserve
+                # that ledger entry and create the missing cleanup outbox once.
+                done, record_version = None, "0019_media_cleanup"
             if done is not None and script.name == "0015_text_vectors.sql":
                 text_table = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_vectors'"
@@ -482,6 +523,13 @@ class Database:
                     connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                     connection.execute("COMMIT")
                     return True
+            if script.name == "0031_import_control.sql" and Database._column_exists(
+                connection, "import_jobs", "cancel_requested"
+            ):
+                # The same column was already added by legacy 0019_import_control.
+                connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                connection.execute("COMMIT")
+                return True
             for statement in _statements(script.read_text(encoding="utf-8")):
                 connection.execute(statement)
             connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (record_version,))

@@ -16,9 +16,11 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from sentrix.application.identity.appearance_sampling import AppearanceSamplingExecutor
 from sentrix.application.identity.enroll_face import EnrollFace, EnrollFaces
 from sentrix.application.identity.extract_moments import ExtractMoments
 from sentrix.application.identity.family_graph_service import FamilyGraphService
+from sentrix.application.identity.observe_appearance import ObserveAppearance
 from sentrix.application.identity.run_insights import RunInsights
 from sentrix.application.media.extract_video_scenes import ExtractVideoScenes, VideoSceneExtraction
 from sentrix.application.media.import_assets import ImportAssets, ImportResult, StagedImport
@@ -33,11 +35,14 @@ from sentrix.application.memories.assign_events import (
 from sentrix.application.memories.build_graph import BuildMemoryGraph
 from sentrix.application.memories.maintain_facts import MaintainFacts
 from sentrix.application.memories.summarize_event import SummarizeEvent
+from sentrix.application.memories.sync_corrections import ReindexCorrectedMemories, SyncCorrections
 from sentrix.application.retrieval.index_observation_text import IndexObservationText
 from sentrix.application.retrieval.index_visual import IndexAssetVisual
 from sentrix.domain.media.import_jobs import ImportJob
 from sentrix.domain.media.models import AssetStatus, MediaType, Observation
 from sentrix.domain.memories.graph import GraphBuildStats
+from sentrix.infrastructure.media.source_address import read_source_address
+from sentrix.infrastructure.media.text_chunks import document_chunks
 from sentrix.runtime.work import import_work
 
 if TYPE_CHECKING:
@@ -48,6 +53,10 @@ log = logging.getLogger("sentrix.bootstrap.import_wiring")
 
 def build_memory_graph(container: Container) -> BuildMemoryGraph:
     """把 2.0 标准记忆端口接到独立图投影用例。"""
+    memory = container.model_profile.memory if container.model_profile is not None else {}
+    causal_batch_size = memory.get("causal_batch_size", 12)
+    if causal_batch_size is not None:
+        causal_batch_size = int(causal_batch_size)
     return BuildMemoryGraph(
         generation_guard=container.database.model_generation,
         assets=container.asset_repository,
@@ -61,6 +70,43 @@ def build_memory_graph(container: Container) -> BuildMemoryGraph:
         family=container.family_graph_repository,
         causal_judge=container.causal_judge,
         vectors=container.vector_repository,
+        causal_batch_size=causal_batch_size,
+        build_lock=lambda: container.database.advisory_lock("graph-build"),
+    )
+
+
+def build_correction_sync(container: Container) -> SyncCorrections:
+    reindex = ReindexCorrectedMemories(
+        container.observation_repository,
+        container.event_repository,
+        container.lexical_index,
+        container.text_embedder,
+        container.text_vector_repository,
+        container.memory_corrections,
+    ).reindex
+
+    def graph(scope: str) -> None:
+        stats = build_memory_graph(container).execute(scope)
+        if stats.causal_status == "degraded":
+            raise RuntimeError("因果边同步降级，请重试")
+
+    return SyncCorrections(container.memory_corrections, reindex, graph)
+
+
+def build_appearance_sampling(container: Container) -> AppearanceSamplingExecutor:
+    """确认 / 合并之后的外观取样：后台线程逐人调视觉模型（请求里只入队）。"""
+    observe = ObserveAppearance(
+        faces=container.face_repository,
+        entities=container.entity_repository,
+        observations=container.observation_repository,
+        appearances=container.appearance_repository,
+        crops=container.person_crop_renderer,
+        vision=container.person_vision,
+    )
+    return AppearanceSamplingExecutor(
+        jobs=container.person_appearance_jobs,
+        entities=container.entity_repository,
+        observe=observe,
     )
 
 
@@ -219,12 +265,27 @@ def _run_family_graph(container: Container, scope_id: str) -> bool:
         if latest is not None and latest.status in {"queued", "running"}:
             return True
         run = repository.create_run(scope_id, {"trigger_type": "ingest", "input_mode": "semantic_text_only"})
+        memory = container.model_profile.memory if container.model_profile is not None else {}
+
+        def cap(key: str, default: int | None) -> int | None:
+            if key not in memory:
+                return default
+            value = memory[key]
+            return None if value is None else int(value)
+
         service = FamilyGraphService(
             generation_guard=container.database.model_generation,
             family=repository,
             events=container.event_repository,
             entities=container.entity_repository,
             model=container.chat_model,
+            people_limit=cap("family_people_limit", 8),
+            observations_per_person=cap("family_observations_per_person", 6),
+            descriptions_per_person=cap("family_descriptions_per_person", 2),
+            description_chars=cap("family_description_chars", 300),
+            cooccurrences_limit=cap("family_cooccurrences_limit", 30),
+            evidence_descriptions_per_person=cap("family_evidence_descriptions", 20),
+            evidence_cooccurrence_observations=cap("family_evidence_cooccurrences", 8),
         )
         service.run(run.id, scope_id)
         return True
@@ -385,6 +446,7 @@ def _build_importer(
         observations=container.observation_repository,
         storage=container.media_storage,
         metadata=container.metadata_reader,
+        address_reader=read_source_address,
         visual_indexer=IndexAssetVisual(
             embedder=container.visual_embedder,
             vectors=container.vector_repository,
@@ -393,13 +455,10 @@ def _build_importer(
         place_indexer=IndexAssetPlace(
             resolver=container.place_resolver, places=container.asset_place_repository
         ),
-        observer=(
-            ObserveAsset(
-                observer=container.vlm_observer,
-                observations=container.observation_repository,
-            )
-            if observe
-            else None
+        observer=ObserveAsset(
+            observer=container.vlm_observer if observe else None,
+            observations=container.observation_repository,
+            storage=container.media_storage,
         ),
         shared_memory_writable=lambda scope: _shared_memory_writable(container, scope),
         event_assigner=assign_active,
@@ -444,6 +503,18 @@ def _text_indexer(container: Container) -> Callable[[Observation, str | None], i
     )
 
     def run(observation: Observation, event_id: str | None) -> int:
+        if observation.source_text:
+            legacy = container.settings.embedding_scheme == "legacy"
+            chunks = document_chunks(
+                observation.source_text,
+                observation.caption,
+                tokenizer_path=container.settings.document_tokenizer_path,
+                endpoint=container.settings.text_embedder_url if legacy else container.settings.wemm_url,
+                token_budget=min(container.settings.document_chunk_tokens, 512)
+                if legacy
+                else container.settings.document_chunk_tokens,
+            )
+            return index.index_document(observation, chunks).rows
         return index.index(observation, event_id).rows
 
     return run

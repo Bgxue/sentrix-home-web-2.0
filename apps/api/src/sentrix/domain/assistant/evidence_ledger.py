@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -73,6 +74,7 @@ class EvidenceType(StrEnum):
     # **S6 补的第三类，也是最后一类。** 三类加起来是「看细节 / 这是谁 / 写着什么」，
     # 正好对应 1.0 那三个视觉工具的分工。
     VISIBLE_TEXT = "visible_text"
+    SOURCE_TEXT = "source_text"
     # ASR/transcribed speech is spoken evidence, not OCR from visible text in an image.
     SPOKEN_CONTENT = "spoken_content"
 
@@ -105,6 +107,25 @@ class RequirementValueType(StrEnum):
 
 #: scope 只允许这四个键；时间/地点/人物是限定条件，不是需求本身。
 REQUIREMENT_SCOPE_KEYS = frozenset({"event", "time", "place", "person"})
+_PERSON_SEPARATOR = re.compile(r"\s*(?:[、，,/／]|和|与|及|\band\b)\s*")
+
+
+def clean_person_name(name: str) -> str:
+    name = name.strip()
+    if len(name) > 1 and (name[0], name[-1]) in {
+        ("“", "”"),
+        ("‘", "’"),
+        ("「", "」"),
+        ("『", "』"),
+        ('"', '"'),
+        ("'", "'"),
+    }:
+        return name[1:-1].strip()
+    return name
+
+
+def split_person_scope(value: str) -> tuple[str, ...]:
+    return tuple(clean_person_name(part) for part in _PERSON_SEPARATOR.split(value))
 
 
 @dataclass

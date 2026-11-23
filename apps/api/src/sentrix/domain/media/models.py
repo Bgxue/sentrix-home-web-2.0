@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
 from sentrix.domain.media.capture_time import CaptureTime
+from sentrix.domain.media.source_metadata import SourceMetadata
 
 
 class MediaType(StrEnum):
@@ -227,6 +228,8 @@ class Asset:
     capture_time: CaptureTime = CaptureTime()
     deletion_state: str = "active"
     deletion_generation: int = 0
+    external_source_id: str | None = None
+    source_metadata: SourceMetadata = field(default_factory=SourceMetadata)
 
     def __post_init__(self) -> None:
         if not isinstance(self.media_type, MediaType):
@@ -240,6 +243,8 @@ MODEL_FACT_CONFIDENCE = 0.65
 
 # 1.0 ``model_clients.py`` 的提示词原文：``facts 最多8项``。
 MODEL_FACT_LIMIT = 8
+
+TEXT_IMPORT_SOURCE = "text_import"
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +305,7 @@ class Observation:
     # 那两个纯规则就只能靠字符串约定去取字段了。
     facts: tuple[ObservationFact, ...] = ()
     revision: int = 1
+    source_text: str = ""
 
     def __post_init__(self) -> None:
         if self.revision < 1:
@@ -308,4 +314,4 @@ class Observation:
     @property
     def has_semantics(self) -> bool:
         """VLM 语义是否已经落上。1.0 用「caption 非空」当这个判据。"""
-        return bool(self.caption or self.place or self.activity or self.event_type)
+        return bool(self.caption or self.place or self.activity or self.event_type or self.source_text)

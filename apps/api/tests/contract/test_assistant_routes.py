@@ -11,14 +11,23 @@ import io
 import json
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from sentrix.domain.assistant.models import ChatMessage, ModelReply, ToolCall
-from sentrix.domain.assistant.tools import TOOL_SPECS, ToolSpec
+from sentrix.domain.assistant.models import (
+    ChatMessage,
+    ChatRole,
+    ModelReply,
+    ToolCall,
+    TurnRecord,
+    TurnStatus,
+)
+from sentrix.domain.assistant.tools import SOURCE_TEXT_PAGE_CHARS, TOOL_SPECS, ToolSpec
 from sentrix.domain.retrieval import scheme
 
 #: 规划那次调用的 system 提示词开头。**分流按它，不按 ``tools`` 空不空**——JIT 剪枝
@@ -161,6 +170,26 @@ def test_a_conversation_can_be_deleted(client: TestClient):
 
     assert client.get(f"/api/v1/assistant/conversations/{created['id']}").status_code == 404
     assert client.delete(f"/api/v1/assistant/conversations/{created['id']}").status_code == 404
+
+
+def test_active_conversation_delete_returns_conflict(client: TestClient):
+    created = make_conversation(client)
+    now = datetime.now(UTC)
+    client.app.state.container.turn_repository.create(
+        TurnRecord(
+            id="turn_delete_busy",
+            conversation_id=created["id"],
+            scope_id=created["scope_id"],
+            question="running",
+            status=TurnStatus.RUNNING,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    response = client.delete(f"/api/v1/assistant/conversations/{created['id']}")
+    assert response.status_code == 409
+    assert response.json()["code"] == "conversation_busy"
+    assert client.get(f"/api/v1/assistant/conversations/{created['id']}").status_code == 200
 
 
 def test_the_detail_view_carries_messages_and_turns(client: TestClient):
@@ -342,6 +371,84 @@ def import_photo(client: TestClient, payload: bytes, scope_id: str = "album1") -
     ).json()["asset_id"]
 
 
+def test_assistant_can_read_past_the_email_preview_and_answer(isolated_app):
+    text = "Woodpecker booking\r\n" + "保留邮件段落。" * 300 + "\r\nBooking reference: NW-70245  \r\n"
+
+    class TextSourceChat:
+        model_id = "fake-text-chat"
+
+        def complete(self, messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> ModelReply:
+            system = messages[0].content
+            if PLANNER_MARKER in system:
+                assert "source_text" in system
+                return planner_reply("source_text", goal="Woodpecker booking reference")
+            if not tools:
+                return final('{"faithful":true,"problems":[],"reason":"supported"}')
+            assert "read_source_text" in {tool.name for tool in tools}
+            tool_results = [
+                json.loads(message.content) for message in messages if message.role is ChatRole.TOOL
+            ]
+            if not tool_results:
+                return tool_call("search_memories", "search", query="Woodpecker")
+            preview = tool_results[0]["preview"]
+            assert all(item.get("external_source_id") != "foreign-mail" for item in preview)
+            hit = next(item for item in preview if item.get("external_source_id") == "woodpecker-mail")
+            handle = hit["handle"]
+            assert hit["media_kind"] == "text" and hit["text_truncated"]
+            assert "NW-70245" not in hit["evidence_summary"]
+            if len(tool_results) == 1:
+                return tool_call("read_source_text", "read-first", asset_handle=handle)
+            first_page = tool_results[1]
+            assert first_page["next_offset"] == SOURCE_TEXT_PAGE_CHARS
+            if len(tool_results) == 2:
+                return tool_call(
+                    "read_source_text", "read-rest", asset_handle=handle, offset=first_page["next_offset"]
+                )
+            last_page = tool_results[2]
+            assert last_page["next_offset"] is None
+            assert first_page["text"] + last_page["text"] == text
+            answer = last_page["text"].rsplit("Booking reference: ", 1)[1].strip()
+            return tool_call(
+                "final_answer",
+                "final",
+                answer=answer,
+                selected_image_handles=[],
+                source_citations=[{"result_set_id": last_page["result_set_id"], "asset_handle": handle}],
+            )
+
+    container = dataclasses.replace(
+        isolated_app.state.container,
+        chat_model=TextSourceChat(),
+        model_health=Mock(check=Mock(return_value=(True, ""))),
+    )
+    isolated_app.state.container = container
+    isolated_app.state.import_executor = container.build_import_executor()
+    isolated_app.state.turn_executor = container.build_turn_executor()
+    with TestClient(isolated_app) as client:
+        for scope, source_id, body in (
+            ("mail-test", "woodpecker-mail", text),
+            ("another-scope", "foreign-mail", "Woodpecker booking reference: AB-00001"),
+        ):
+            response = client.post(
+                "/api/v1/media/import",
+                files={"file": ("booking.txt", body.encode(), "text/plain")},
+                data={"scope_id": scope, "external_source_id": source_id},
+            )
+            assert response.status_code == 201, response.text
+        conversation = make_conversation(client, scope_id="mail-test")
+        turn = start_turn(client, conversation["id"], message="What is the Woodpecker booking reference?")
+        record = poll_until_terminal(client, turn["turn_id"])
+
+    assert record["status"] == "complete", record
+    assert record["result"]["answer"] == "NW-70245"
+    assert len(record["result"]["attachments"]) == 1
+    citation = record["result"]["attachments"][0]
+    assert citation["source_id"] == "woodpecker-mail"
+    assert citation["media_type"] == "text"
+    assert "NW-70245" in citation["excerpt"]
+    assert record["result"]["requirements"][0]["satisfied_by"] == ["read-first", "read-rest"]
+
+
 def test_a_turn_exposes_the_retrieved_candidates(candidate_client: TestClient):
     """终态载荷里要能看到**检索抓回来的那批候选**，与交付的那批分开。
 
@@ -387,6 +494,24 @@ def test_cancel_contract_distinguishes_request_from_worker_exit(client, kind):
     control = client.app.state.container.operation_control
     path = "/api/v1/assistant/turns/example/cancel" if kind == "turn" else "/api/v1/imports/example/cancel"
     assert client.post(path).status_code == 404
+    if kind == "turn":
+        from datetime import UTC, datetime
+
+        from sentrix.domain.assistant.models import TurnRecord, TurnStatus
+
+        conversation = make_conversation(client)
+        now = datetime.now(UTC)
+        client.app.state.container.turn_repository.create(
+            TurnRecord(
+                id="example",
+                conversation_id=conversation["id"],
+                scope_id="album1",
+                question="test",
+                status=TurnStatus.PENDING,
+                created_at=now,
+                updated_at=now,
+            )
+        )
     control.start(kind + ":example")
     try:
         for _ in range(2):
@@ -463,6 +588,80 @@ def test_worker_start_failure_records_terminal_failure_and_releases_capacity(cli
     assert record["termination_reason"] == "worker_start_failed"
     cleanup = client.post(f"/api/v1/assistant/turns/{record['id']}/cancel").json()
     assert cleanup["cleanup_status"] == "stopped"
+
+
+def test_standard_mode_executes_two_turns_concurrently(client):
+    import threading
+
+    entered = threading.Barrier(3)
+    release = threading.Event()
+    delegate = client.app.state.container.chat_model
+
+    class BlockedModel:
+        def complete(self, messages, tools):
+            if not release.is_set():
+                entered.wait(timeout=5)
+                assert release.wait(5)
+            return delegate.complete(messages, tools)
+
+    assert not client.app.state.container.settings.experience_mode
+    client.app.state.container = dataclasses.replace(client.app.state.container, chat_model=BlockedModel())
+    turns = []
+    try:
+        for _ in range(2):
+            conversation = make_conversation(client)
+            turns.append(start_turn(client, conversation["id"]))
+        entered.wait(timeout=5)
+    finally:
+        release.set()
+    for turn in turns:
+        assert poll_until_terminal(client, turn["turn_id"])["status"] != "pending"
+
+
+def test_experience_mode_leaves_execution_to_persistent_executor(client, monkeypatch):
+    import threading
+
+    container = client.app.state.container
+    client.app.state.container = dataclasses.replace(
+        container, settings=container.settings.model_copy(update={"experience_mode": True})
+    )
+
+    original_start = threading.Thread.start
+
+    def unexpected_thread(thread):
+        if thread.name.startswith("turn-"):
+            raise AssertionError("experience route must not launch a second worker")
+        return original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", unexpected_thread)
+    conversation = make_conversation(client)
+    turn = start_turn(client, conversation["id"])
+    record = container.turn_repository.get(turn["turn_id"])
+    assert record.status.value == "pending"
+    assert record.attempt_no == 0
+
+
+def test_completed_idempotent_submission_does_not_restart_worker(client, monkeypatch):
+    import threading
+
+    conversation = make_conversation(client)
+    path = f"/api/v1/assistant/conversations/{conversation['id']}/turns"
+    kwargs = {"json": {"message": "你好"}, "headers": {"Idempotency-Key": "repeat"}}
+    first = client.post(path, **kwargs).json()
+    poll_until_terminal(client, first["turn_id"])
+
+    original_start = threading.Thread.start
+
+    def unexpected_thread(thread):
+        if thread.name.startswith("turn-"):
+            raise AssertionError("completed turn must not execute again")
+        return original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", unexpected_thread)
+    second = client.post(path, **kwargs)
+    assert second.status_code == 202
+    assert second.json()["turn_id"] == first["turn_id"]
+    assert len(client.get(f"/api/v1/assistant/conversations/{conversation['id']}").json()["turns"]) == 1
 
 
 def test_include_debug_puts_the_exact_model_calls_in_the_turn_trace(client: TestClient):

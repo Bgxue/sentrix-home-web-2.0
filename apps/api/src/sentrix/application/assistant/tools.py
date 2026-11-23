@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -38,14 +39,20 @@ from sentrix.application.assistant.query_memory_facts import QueryMemoryFacts
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, RetrieveEvidence
 from sentrix.application.retrieval.retrieve_graph import graph_direction, graph_intent
 from sentrix.domain.assistant.evidence_binding import fact_value_type
-from sentrix.domain.assistant.evidence_ledger import EvidenceType
-from sentrix.domain.assistant.models import Attachment
+from sentrix.domain.assistant.evidence_ledger import (
+    EvidenceRequirement,
+    EvidenceType,
+    RequirementValueType,
+    clean_person_name,
+    split_person_scope,
+)
+from sentrix.domain.assistant.models import AmbiguousPersonName, Attachment, PersonProfile
 from sentrix.domain.assistant.ports import PersonDirectory, ResultSetRepository
 from sentrix.domain.assistant.result_set import PAGE_SIZE, ResultSet, ResultSetEntry
-from sentrix.domain.assistant.tools import MAX_DELIVERED_PHOTOS
+from sentrix.domain.assistant.tools import MAX_DELIVERED_PHOTOS, SOURCE_TEXT_PAGE_CHARS
 from sentrix.domain.identity.ports import FaceRepository, PersonCropRenderer
 from sentrix.domain.media.inspection import CERTAINTY_SUPPORTED
-from sentrix.domain.media.models import MediaType, Observation
+from sentrix.domain.media.models import Asset, MediaType, Observation
 from sentrix.domain.media.ports import (
     AssetRepository,
     ObservationRepository,
@@ -54,7 +61,10 @@ from sentrix.domain.media.ports import (
 )
 from sentrix.domain.memories.ports import EventRepository
 from sentrix.domain.places.ports import AssetPlaceRepository
+from sentrix.domain.retrieval.conditions import Condition, Strictness
 from sentrix.domain.retrieval.fact_query import FactRejection
+from sentrix.domain.retrieval.time_expression import parse_time_expression
+from sentrix.domain.spaces.ports import SpaceRepository
 
 log = logging.getLogger("sentrix.assistant.tools")
 
@@ -63,6 +73,31 @@ DEFAULT_INSPECT_QUESTION = "请描述这张照片"
 
 DEFAULT_SEARCH_LIMIT = 6
 MAX_SEARCH_LIMIT = 6
+
+_WHO_SUFFIX = re.compile(r"(?:请问\s*)?([^，。？！?！]{1,80}?)\s*是谁(?:呀|啊|呢)?")
+_WHO_PREFIX = re.compile(r"(?:请问\s*)?谁是\s*([^，。？！?！]{1,80})")
+_PERSON_PHOTOS = re.compile(
+    r"(?:请\s*)?(?:给我看看|给我找|帮我找|找一下|查找|找|看看|看一下)?\s*"
+    r"([^，。？！?！]{1,80}?)\s*的\s*(?:照片|图片)"
+)
+
+
+def _person_question(question: str) -> tuple[str, bool] | None:
+    query = question.strip().rstrip("？?。!！").strip()
+    for pattern, photos_requested in ((_WHO_SUFFIX, False), (_WHO_PREFIX, False), (_PERSON_PHOTOS, True)):
+        if match := pattern.fullmatch(query):
+            return clean_person_name(match.group(1)), photos_requested
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class KnownPersonAnswer:
+    answer: str
+    person: PersonProfile | None = None
+    result_set: ResultSet | None = None
+    attachments: tuple[Attachment, ...] = ()
+    photos_requested: bool = False
+
 
 # 复合摘要的三个上限，逐条取自 1.0 ``agent_runtime/tools.py:371-414`` 的
 # ``_observation_summary``（单段文字 120 字、整串 300 字、列表取前 8 项）。
@@ -86,6 +121,20 @@ _LEVEL_BY_EVIDENCE_CLASS: Mapping[str, str] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class ToolLimits:
+    """模型可见结果的长度上限。local 等于今天的常量；cloud 可放大。"""
+
+    summary_text_chars: int = _SUMMARY_TEXT_LIMIT
+    summary_ocr_chars: int = _SUMMARY_OCR_LIMIT
+    summary_list_items: int = _SUMMARY_LIST_LIMIT
+    speech_segments: int = 12
+    speech_chars: int = 1000
+    read_text_chars: int = 1600
+    read_text_lines: int = 8
+    read_text_line_chars: int = 150
+
+
 #: 「合影」的判据：**这张照片上有两个人以上**。1.0 判的是「caption/activity 里出现了
 #: 「合影」两个字」——一条硬编码的题型关键词，而它服务的是 487 道评测题里的 **1 道**
 #: （「一共拍了几张不同人数的合影」）。人数据已经在了（人脸绑定 + 观察快照），按数据判
@@ -106,7 +155,7 @@ def _group_photo_rows(preview: Sequence[Mapping[str, Any]]) -> list[Mapping[str,
     ]
 
 
-def _observation_summary(observation: Observation | None) -> str:
+def _observation_summary(observation: Observation | None, *, limits: ToolLimits | None = None) -> str:
     """一条观察压成给模型看的一句话。分段顺序照 1.0，用 2.0 现成的列。
 
     ``caption → activity → place → objects[:8] → clothing[:8] → 文字：…``
@@ -119,6 +168,7 @@ def _observation_summary(observation: Observation | None) -> str:
     """
     if observation is None:
         return ""
+    limit = limits or ToolLimits()
     parts: list[str] = []
     for value in (observation.caption, observation.activity, observation.place):
         text = (value or "").strip()
@@ -131,11 +181,11 @@ def _observation_summary(observation: Observation | None) -> str:
             if text and text not in labels:
                 labels.append(text)
         if labels:
-            parts.append("、".join(labels[:_SUMMARY_LIST_LIMIT]))
+            parts.append("、".join(labels[: limit.summary_list_items]))
     ocr = (observation.ocr_text or "").strip()
     if ocr:
-        parts.append(f"文字：{ocr[:_SUMMARY_OCR_LIMIT]}")
-    return "；".join(parts)[:_SUMMARY_TEXT_LIMIT]
+        parts.append(f"文字：{ocr[: limit.summary_ocr_chars]}")
+    return "；".join(parts)[: limit.summary_text_chars]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +213,21 @@ def _failure(reason: str, message: str) -> ToolOutcome:
     )
 
 
+def _text_source_metadata(asset: Asset) -> dict[str, str]:
+    metadata = {}
+    if asset.external_source_id is not None:
+        metadata["external_source_id"] = asset.external_source_id
+    if asset.capture_time.source == "text_source":
+        metadata["source_timestamp"] = asset.capture_time.raw
+    metadata.update(
+        document_type=asset.source_metadata.document_type or "document",
+        title=asset.source_metadata.title,
+        summary=asset.source_metadata.summary,
+        source_version=asset.content_sha256,
+    )
+    return metadata
+
+
 def _clamp_limit(value: Any) -> int:
     try:
         parsed = int(value)
@@ -186,12 +251,16 @@ class AssistantToolbox:
         person_crops: PersonCropRenderer,
         asset_places: AssetPlaceRepository | None = None,
         events: EventRepository | None = None,
+        limits: ToolLimits | None = None,
+        spaces: SpaceRepository | None = None,
     ) -> None:
+        self._limits = limits or ToolLimits()
         self._retrieval = retrieval
         self._assets = assets
         self._result_sets = result_sets
         self._people = people
         self._memory_facts = memory_facts
+        self._spaces = spaces
         # 照片的**行政地点**（导入期由 EXIF GPS 反解而来）。preview 的 ``place``
         # 必须取这一份而不是 ``observations.place``——理由见 ``_place_label``。
         self._asset_places = asset_places
@@ -217,9 +286,17 @@ class AssistantToolbox:
         now: datetime,
         question: str = "",
         graph_enabled: bool = True,
+        requirements: Sequence[EvidenceRequirement] = (),
     ) -> ToolOutcome:
         if name == "search_memories":
-            return self._search(arguments, scope_id=scope_id, now=now, graph_enabled=graph_enabled)
+            return self._search(
+                arguments,
+                scope_id=scope_id,
+                now=now,
+                graph_enabled=graph_enabled,
+                question=question,
+                requirements=requirements,
+            )
         if name == "get_result_page":
             return self._page(arguments, scope_id=scope_id)
         if name == "query_photo_people":
@@ -228,8 +305,18 @@ class AssistantToolbox:
             return self._inspect_photo(arguments, scope_id=scope_id, question=question)
         if name == "read_photo_text":
             return self._read_photo_text(arguments, scope_id=scope_id)
+        if name == "read_source_text":
+            return self._read_source_text(arguments, scope_id=scope_id)
         if name == "get_person_profile":
-            return self._person(arguments, scope_id=scope_id)
+            return self._person(
+                arguments,
+                scope_id=scope_id,
+                include_portrait=any(
+                    item.evidence_type is EvidenceType.PERSON_PROFILE
+                    and item.value_type is RequirementValueType.DESCRIPTION
+                    for item in requirements
+                ),
+            )
         if name == "query_memory_facts":
             return self._facts(arguments, scope_id=scope_id, now=now)
         return _failure("unknown_tool", f"没有名为 {name} 的工具。")
@@ -288,6 +375,7 @@ class AssistantToolbox:
                 # 参数里有、实际没应用：不能当已应用。时间表达式解析失败就是这条，
                 # 静默忽略会把「2017 年那场婚礼」的统计退化成整个相册。
                 "filters_not_applied": not_applied,
+                "person_names": answer.person_names,
                 "coverage": dict(answer.coverage),
                 "confidence": 1.0,
             },
@@ -303,10 +391,65 @@ class AssistantToolbox:
         scope_id: str,
         now: datetime,
         graph_enabled: bool = True,
+        question: str = "",
+        requirements: Sequence[EvidenceRequirement] = (),
     ) -> ToolOutcome:
         query = str(arguments.get("query") or "").strip()
         if not query:
             return _failure("empty_query", "query 不能为空，请用用户问题里的实词。")
+        source_type = str(arguments.get("source_type") or "all")
+        if source_type not in {"all", "email", "document"}:
+            return _failure("invalid_source_type", "source_type 需为 all、email 或 document")
+
+        scopes = [dict(item.scope) for item in requirements]
+        names = tuple(dict.fromkeys(scope["person"] for scope in scopes if scope.get("person")))
+        try:
+            groups = [self._search_people(name, scope_id) for name in names]
+            if not groups:
+                simple = _person_question(question or query)
+                exact_name = simple[0] if simple else ""
+                if not exact_name and query == question.strip().rstrip("？?。!！"):
+                    exact_name = clean_person_name(query)
+                if exact_name:
+                    person = self._people.lookup(exact_name, scope_id)
+                    if person and person.confirmed and person.entity_id:
+                        groups = [(person,)]
+        except AmbiguousPersonName:
+            return _failure("ambiguous_person", "有多位已确认人物匹配这个姓名，请补充信息。")
+        if any(not group for group in groups):
+            return _failure("unresolved_person", "无法确认提到的相册人物，请核对姓名或别名。")
+
+        if re.search(r"合照|合影", question or query) and len(groups) > 1:
+            groups = [tuple(dict.fromkeys(person for group in groups for person in group))]
+        person_assets: dict[str, tuple[str, ...]] = {}
+        people_by_asset: dict[str, dict[str, tuple[str, ...]]] = {}
+        for group in groups:
+            for person in group:
+                if person.entity_id not in person_assets:
+                    person_assets[person.entity_id] = self._people.asset_ids(person)
+            # The first person's ordering is by capture time. Keep it when intersecting.
+            first_ids = person_assets[group[0].entity_id]
+            common = set(first_ids)
+            for person in group[1:]:
+                common.intersection_update(person_assets[person.entity_id])
+            names_and_aliases = {person.name: person.aliases for person in group}
+            for asset_id in first_ids:
+                if asset_id in common:
+                    people_by_asset.setdefault(asset_id, {}).update(names_and_aliases)
+
+        times = {scope["time"] for scope in scopes if scope.get("time")}
+        places = {scope["place"] for scope in scopes if scope.get("place")}
+        time = next(iter(times)) if groups and len(times) == 1 else ""
+        place = next(iter(places)) if groups and len(places) == 1 else ""
+        bounds = parse_time_expression(time)
+        conditions = [Condition("time", time, key="time")] if bounds else []
+        if place:
+            conditions.append(Condition("place", place, key="place", strictness=Strictness.SEMANTIC))
+        excluded_scopes = (
+            frozenset(space.id for space in self._spaces.list_all() if not space.include_in_people)
+            if not scope_id and self._spaces is not None
+            else frozenset()
+        )
 
         result = self._retrieval.execute(
             EvidenceRequest(
@@ -314,6 +457,12 @@ class AssistantToolbox:
                 scope_id=scope_id,
                 limit=DEFAULT_SEARCH_LIMIT,
                 graph_enabled=graph_enabled,
+                linked_person_assets=tuple(people_by_asset) if groups else None,
+                time_bounds=bounds,
+                place=place,
+                conditions=tuple(conditions),
+                excluded_scopes=excluded_scopes,
+                source_types=(source_type,) if source_type != "all" else (),
             )
         )
         result_set = ResultSet(
@@ -340,6 +489,7 @@ class AssistantToolbox:
         return self._page_outcome(
             result_set,
             page_no=1,
+            confirmed_people=people_by_asset,
             extra={
                 "backend": result.backend,
                 "degraded": result.degraded,
@@ -355,8 +505,24 @@ class AssistantToolbox:
                 "graph_primary_asset_ids": list(result.primary_asset_ids),
                 "graph_fused_asset_ids": list(result.fused_asset_ids),
                 "graph_policy": {"intent": graph_intent(query), "direction": graph_direction(query)},
+                "filters_applied": {"time": time} if bounds else {},
             },
         )
+
+    def _search_people(self, name: str, scope_id: str) -> tuple[PersonProfile, ...]:
+        profile = self._people.lookup(clean_person_name(name), scope_id)
+        if profile and profile.confirmed and profile.entity_id:
+            return (profile,)
+        parts = split_person_scope(name)
+        if len(parts) == 1:
+            return ()
+        people: dict[str, PersonProfile] = {}
+        for part in parts:
+            profile = self._people.lookup(part, scope_id)
+            if profile is None or not profile.confirmed or not profile.entity_id:
+                return ()
+            people[profile.entity_id] = profile
+        return tuple(people.values())
 
     # ---- get_result_page ----------------------------------------------------
 
@@ -392,10 +558,26 @@ class AssistantToolbox:
         return self._page_outcome(result_set, page_no=page_no)
 
     def _page_outcome(
-        self, result_set: ResultSet, *, page_no: int, extra: Mapping[str, Any] | None = None
+        self,
+        result_set: ResultSet,
+        *,
+        page_no: int,
+        extra: Mapping[str, Any] | None = None,
+        confirmed_people: Mapping[str, Mapping[str, tuple[str, ...]]] | None = None,
     ) -> ToolOutcome:
         page = result_set.page(page_no)
         preview = [self._preview(entry) for entry in page.entries]
+        people_by_asset: dict[str, tuple[str, ...]] = {}
+        if confirmed_people:
+            for entry, row in zip(page.entries, preview, strict=True):
+                if matched := confirmed_people.get(entry.asset_id):
+                    row["people"] = list(dict.fromkeys([*row.get("people", []), *matched]))
+                    row["people_count"] = max(row["people_count"], len(matched))
+                    people_by_asset[entry.asset_id] = tuple(
+                        dict.fromkeys(
+                            name for canonical, aliases in matched.items() for name in (canonical, *aliases)
+                        )
+                    )
         # 1.0 ``_RETRIEVAL_TOP_KEEP`` 里那三个 ``group_photo_*`` 的等价物，**判据换了**
         # （见 ``_group_photo_rows``）。
         group_rows = _group_photo_rows(preview)
@@ -453,6 +635,8 @@ class AssistantToolbox:
         }
         if extra:
             observation.update(extra)
+        if people_by_asset:
+            observation["people_by_asset"] = people_by_asset
         return ToolOutcome(observation=observation, model_visible=model_visible)
 
     def _place_label(self, asset_id: str) -> str:
@@ -470,7 +654,7 @@ class AssistantToolbox:
         place = self._asset_places.get(asset_id)
         return place.display() if place is not None else ""
 
-    def _preview(self, entry: ResultSetEntry) -> Mapping[str, Any]:
+    def _preview(self, entry: ResultSetEntry) -> dict[str, Any]:
         """一条候选在**模型眼里**的样子。
 
         **这是模型获取照片信息的主要手段，字段按 1.0 的 ``_preview_entry``
@@ -502,6 +686,27 @@ class AssistantToolbox:
         asset = self._assets.get(entry.asset_id)
         observations = self._observations.list_by_asset(entry.asset_id)
         latest = observations[0] if observations else None
+        if asset is not None and asset.media_type is MediaType.TEXT:
+            text = latest.source_text if latest else ""
+            return {
+                "handle": entry.handle,
+                "file_name": asset.file_name,
+                "media_kind": "text",
+                "source_kind": asset.source_metadata.document_type or "text",
+                "level": _LEVEL_BY_EVIDENCE_CLASS.get(entry.evidence_class, ""),
+                "people_count": 0,
+                "evidence_summary": "\n".join(
+                    part
+                    for part in (
+                        asset.source_metadata.title,
+                        asset.source_metadata.summary,
+                        text[:_SUMMARY_TEXT_LIMIT],
+                    )
+                    if part
+                ),
+                "text_truncated": len(text) > _SUMMARY_TEXT_LIMIT,
+                **_text_source_metadata(asset),
+            }
         location = self._asset_places.get(entry.asset_id) if self._asset_places is not None else None
         row: dict[str, Any] = {
             "handle": entry.handle,
@@ -546,7 +751,7 @@ class AssistantToolbox:
             # ——「里面有谁」「有几个人」「一共拍了几张不同人数的合影」——而这几个问题
             # 此前只能靠逐张 ``query_photo_people`` 或 ``inspect_photo`` 去凑。
             "people_count": self._people_count(entry.asset_id),
-            "evidence_summary": _observation_summary(latest),
+            "evidence_summary": _observation_summary(latest, limits=self._limits),
             **self._speech_preview(asset),
         }
         # 全未知的子字段只保留“未知”信号，不发送空壳；有真实来源/坐标/行政区时原样保留。
@@ -613,7 +818,7 @@ class AssistantToolbox:
                         {
                             "start_sec": start_sec,
                             "end_sec": end_sec,
-                            "text": text[:1000],
+                            "text": text[: self._limits.speech_chars],
                             "speaker": str(segment.get("speaker") or ""),
                         }
                     )
@@ -624,13 +829,13 @@ class AssistantToolbox:
                         {
                             "scene_start_sec": scene.source_start_sec,
                             "scene_end_sec": scene.source_end_sec,
-                            "text": transcript[:1000],
+                            "text": transcript[: self._limits.speech_chars],
                         }
                     )
         if not evidence:
             return {}
         return {
-            "speech_evidence": evidence[:12],
+            "speech_evidence": evidence[: self._limits.speech_segments],
             "speech_evidence_note": (
                 "语音证据来自视频 ASR 转写；关键帧仅显示与该帧时间戳重叠的语音片段。"
                 "可直接用于回答说话内容，不要改用图片 OCR。"
@@ -739,6 +944,9 @@ class AssistantToolbox:
                 log.warning("交付的 handle 指向一个已不存在的资产，已丢弃: %s", asset_id)
                 rejected.append(handle)
                 continue
+            if asset.media_type is MediaType.TEXT:
+                rejected.append(handle)
+                continue
             attachments.append(
                 Attachment(
                     handle=handle,
@@ -773,6 +981,60 @@ class AssistantToolbox:
         )
 
     # ---- query_photo_people -------------------------------------------------
+
+    def cite_sources(
+        self, citations: Sequence[Mapping[str, Any]], *, scope_id: str, reads: Sequence[Mapping[str, Any]]
+    ) -> tuple[Attachment, ...]:
+        """引用必须绑定本轮实际读取的原文范围，句柄在其所属结果集内解析。"""
+        items: list[Attachment] = []
+        seen: set[tuple[str, int, int]] = set()
+        for citation in citations[:20]:
+            set_id, handle = str(citation.get("result_set_id") or ""), str(citation.get("asset_handle") or "")
+            matching = [
+                read
+                for read in reads
+                if read.get("result_set_id") == set_id and read.get("asset_handle") == handle
+            ]
+            if not matching:
+                raise ValueError("来源引用需先使用 read_source_text 读取原文")
+            result = self._result_sets.get(set_id)
+            asset_id = result.resolve(handle) if result is not None and result.scope_id == scope_id else None
+            asset = self._assets.get(asset_id) if asset_id else None
+            if asset is None or asset.scope_id != scope_id or asset.media_type is not MediaType.TEXT:
+                raise ValueError("来源引用不属于本轮可访问的文本资料")
+            read = matching[-1]
+            offset = citation.get("offset", read["offset"])
+            end = citation.get("end_offset", int(read["offset"]) + len(str(read["text"])))
+            if (
+                type(offset) is not int
+                or type(end) is not int
+                or not any(
+                    int(r["offset"]) <= offset < end <= int(r["offset"]) + len(str(r["text"]))
+                    for r in matching
+                )
+            ):
+                raise ValueError("引用范围需位于实际读取的原文内")
+            key = (asset.id, offset, end)
+            if key in seen:
+                continue
+            seen.add(key)
+            original = self._observations.list_by_asset(asset.id)[0].source_text
+            items.append(
+                Attachment(
+                    handle=handle,
+                    asset_id=asset.id,
+                    file_name=asset.file_name,
+                    media_type="text",
+                    source_type=asset.source_metadata.document_type or "document",
+                    source_id=asset.external_source_id or asset.id,
+                    title=asset.source_metadata.title,
+                    source_timestamp=asset.capture_time.raw,
+                    offset=offset,
+                    end_offset=end,
+                    excerpt=original[offset:end],
+                )
+            )
+        return tuple(items)
 
     def _photo_people(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
         """一张照片自己的已确认人物 + 未确认同行者。1.0 ``tools.py:2555-2608``。
@@ -1099,9 +1361,10 @@ class AssistantToolbox:
             },
             model_visible={
                 "asset_handle": handle,
-                "full_text": text[:1600],
+                "full_text": text[: self._limits.read_text_chars],
                 "text_regions": [
-                    {"text": line[:150], "source": "ingestion_ocr"} for line in text.splitlines()[:8]
+                    {"text": line[: self._limits.read_text_line_chars], "source": "ingestion_ocr"}
+                    for line in text.splitlines()[: self._limits.read_text_lines]
                 ],
                 "certainty": CERTAINTY_SUPPORTED,
                 "source": "ingestion_ocr",
@@ -1109,13 +1372,119 @@ class AssistantToolbox:
             },
         )
 
+    def _read_source_text(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
+        result_set = self._result_sets.get(str(arguments.get("result_set_id") or ""))
+        if result_set is None:
+            return _failure("unknown_result_set", "请先检索相关文本资料。")
+        if result_set.scope_id != scope_id:
+            return _failure("scope_mismatch", "这个结果集不属于当前资料范围。")
+
+        handle = str(arguments.get("asset_handle") or "").strip()
+        asset_id = result_set.resolve(handle)
+        if asset_id is None:
+            return _failure("bad_handle", "请使用当前检索预览中返回的 handle。")
+        asset = self._assets.get(asset_id)
+        if asset is None or asset.scope_id != scope_id:
+            return _failure("asset_unavailable", "当前资料范围内已无法读取这条资料。")
+        if asset.media_type is not MediaType.TEXT:
+            return _failure("unsupported_media_type", "请选择 media_kind=text 的资料。")
+
+        observations = self._observations.list_by_asset(asset.id)
+        text = observations[0].source_text if observations else ""
+        if not text:
+            return _failure("source_text_unavailable", "这条资料没有可读取的原文。")
+        offset = arguments.get("offset", 0)
+        if type(offset) is not int or not 0 <= offset < len(text):
+            return _failure("bad_offset", "请从 0 开始，或用上一段返回的 next_offset 续读。")
+        end = min(offset + SOURCE_TEXT_PAGE_CHARS, len(text))
+        page = {
+            "result_set_id": result_set.id,
+            "asset_handle": handle,
+            "text": text[offset:end],
+            "offset": offset,
+            "next_offset": end if end < len(text) else None,
+            "total_chars": len(text),
+            **_text_source_metadata(asset),
+        }
+        return ToolOutcome(
+            observation={**page, "asset_id": asset.id, "result_set_id": result_set.id},
+            model_visible=page,
+        )
+
     # ---- get_person_profile -------------------------------------------------
 
-    def _person(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
+    def _person_result_set(
+        self, person: PersonProfile, scope_id: str, query: str, now: datetime
+    ) -> ResultSet:
+        visible: list[str] = []
+        for asset_id in self._people.asset_ids(person):
+            asset = self._assets.get(asset_id)
+            if asset is not None and asset.media_type is MediaType.IMAGE and Path(asset.path).is_file():
+                visible.append(asset_id)
+                if len(visible) >= DEFAULT_SEARCH_LIMIT:
+                    break
+        result_set = ResultSet(
+            id=f"rs_{uuid.uuid4().hex[:12]}",
+            scope_id=scope_id,
+            query=query,
+            asset_ids=tuple(visible),
+            created_at=now,
+            evidence_classes=dict.fromkeys(visible, "exact"),
+        )
+        self._result_sets.add(result_set)
+        return result_set
+
+    def known_person_answer(self, question: str, scope_id: str, now: datetime) -> KnownPersonAnswer | None:
+        intent = _person_question(question)
+        if intent is None or not intent[0]:
+            return None
+        name, photos_requested = intent
+        try:
+            person = self._people.lookup(name, scope_id)
+        except AmbiguousPersonName:
+            return KnownPersonAnswer(f"有多位已确认人物匹配「{name}」。你指的是哪一位？")
+        if person is None or not person.entity_id or not person.confirmed:
+            return None
+        paragraphs: list[str] = []
+        if not photos_requested:
+            paragraphs.append(
+                f"「{name}」是相册里「{person.name}」的别名。"
+                if name != person.name
+                else f"「{person.name}」是相册中已确认的人物。"
+            )
+            membership = {"family": "家人", "friend": "朋友"}.get(person.membership)
+            if membership:
+                paragraphs.append(f"相册中记录的归属是{membership}。")
+            if person.relationships:
+                paragraphs.append(
+                    "相册中记录的关系是"
+                    + "、".join(
+                        f"「{relation.other_name}」的{relation.predicate}"
+                        for relation in person.relationships
+                    )
+                    + "。"
+                )
+        result_set = self._person_result_set(person, scope_id, question, now)
+        handles = [entry.handle for entry in result_set.page(1, page_size=3).entries]
+        attachments = self.deliver(result_set.id, handles, scope_id=scope_id).attachments
+        if attachments:
+            paragraphs.append(f"下面是与「{person.name}」关联的照片。")
+        elif photos_requested:
+            paragraphs.append(f"当前没有可显示的「{person.name}」的关联照片。")
+        return KnownPersonAnswer("\n\n".join(paragraphs), person, result_set, attachments, photos_requested)
+
+    def _person(
+        self, arguments: Mapping[str, Any], *, scope_id: str, include_portrait: bool = False
+    ) -> ToolOutcome:
         name = str(arguments.get("person") or "").strip()
         if not name:
             return _failure("empty_person", "person 不能为空。")
-        profile = self._people.lookup(name, scope_id)
+        try:
+            profile = self._people.lookup(
+                clean_person_name(name), scope_id, include_portrait=include_portrait
+            )
+        except AmbiguousPersonName:
+            return _failure("ambiguous_person", "有多位已确认人物匹配这个姓名，请补充信息。")
         if profile is None or not profile.confirmed:
             return ToolOutcome(
                 observation={"person": name, "found": False},
@@ -1127,6 +1496,24 @@ class AssistantToolbox:
                 # 身份层还没建起来（S5）。封口而不是让门禁反复逼模型去查一个查不到的东西。
                 blocks=EvidenceType.PERSON_PROFILE,
             )
+        visible: dict[str, Any] = {
+            "person": profile.name,
+            "aliases": list(profile.aliases),
+            "membership": profile.membership,
+            "relationships": [
+                {"predicate": item.predicate, "other_name": item.other_name, "source": item.source}
+                for item in profile.relationships
+            ],
+        }
+        if profile.membership_source:
+            visible["membership_source"] = profile.membership_source
+        if profile.family_role_label:
+            visible["family_role_label"] = profile.family_role_label
+        if include_portrait:
+            if profile.photo_portrait:
+                visible["photo_portrait"] = profile.photo_portrait
+            elif profile.summary and profile.summary_source:
+                visible.update(summary=profile.summary, summary_source=profile.summary_source)
         return ToolOutcome(
             # 两份投影的差集就是这个工具的信息边界（见模块 docstring）：内部那份多一个
             # 「有几条关系」——那是给账本与门禁看的量，模型不需要它，给了反而会拿数量
@@ -1136,21 +1523,18 @@ class AssistantToolbox:
                 "found": True,
                 "membership": profile.membership,
                 "relationship_count": len(profile.relationships),
-            },
-            model_visible={
-                "person": profile.name,
-                "membership": profile.membership,
-                "membership_source": profile.membership_source,
-                "summary": profile.summary,
+                "entity_id": profile.entity_id,
+                "aliases": list(profile.aliases),
                 "relationships": [
                     {
                         "predicate": item.predicate,
                         "other_name": item.other_name,
-                        "source": item.source,
+                        "aliases": item.other_aliases,
                     }
                     for item in profile.relationships
                 ],
             },
+            model_visible=visible,
         )
 
 

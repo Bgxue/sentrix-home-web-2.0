@@ -10,6 +10,7 @@ from datetime import datetime
 
 from sentrix.domain.media.capture_time import CaptureTime, restore_capture_timezone
 from sentrix.domain.media.models import (
+    TEXT_IMPORT_SOURCE,
     Asset,
     AssetStatus,
     GpsPoint,
@@ -18,13 +19,14 @@ from sentrix.domain.media.models import (
     ObservationFact,
 )
 from sentrix.domain.media.ports import ObservationSemantics, PeopleSnapshotEntry
+from sentrix.domain.media.source_metadata import SourceMetadata
 from sentrix.infrastructure.persistence.database import Database
 
 _ASSET_COLUMNS = (
     "id, scope_id, file_name, media_type, path, mime_type, size_bytes, status,"
     " content_sha256, captured_at, gps_latitude, gps_longitude, created_at, updated_at,"
     " derived_kind, parent_asset_id, source_timestamp_sec, capture_time_json,"
-    " deletion_state, deletion_generation"
+    " deletion_state, deletion_generation, external_source_id, metadata_json"
 )
 
 
@@ -59,6 +61,10 @@ def _row_to_asset(row: sqlite3.Row) -> Asset:
         derived_kind=row["derived_kind"],
         parent_asset_id=row["parent_asset_id"],
         source_timestamp_sec=row["source_timestamp_sec"],
+        external_source_id=row["external_source_id"],
+        source_metadata=SourceMetadata.from_dict(
+            json.loads(row["metadata_json"] or "{}").get("source_metadata", {})
+        ),
     )
 
 
@@ -76,28 +82,55 @@ class SqliteAssetRepository:
         读要带回派生物的血缘，写只服务非派生物。
         """
         with self._database.connect() as connection, connection:
-            connection.execute(
-                "INSERT INTO assets (id, scope_id, file_name, media_type, path, mime_type,"
-                " size_bytes, status, content_sha256, captured_at, gps_latitude, gps_longitude,"
-                " created_at, updated_at, capture_time_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    asset.id,
-                    asset.scope_id,
-                    asset.file_name,
-                    asset.media_type.value,
-                    asset.path,
-                    asset.mime_type,
-                    asset.size_bytes,
-                    asset.status.value,
-                    asset.content_sha256,
-                    asset.captured_at.isoformat() if asset.captured_at else None,
-                    asset.captured_location.latitude if asset.captured_location else None,
-                    asset.captured_location.longitude if asset.captured_location else None,
-                    asset.created_at.isoformat(),
-                    asset.updated_at.isoformat(),
-                    json.dumps(dataclasses.asdict(asset.capture_time)),
-                ),
-            )
+            self._insert(connection, asset)
+
+    def get_or_add_text_source(self, asset: Asset) -> tuple[Asset, bool]:
+        with self._database.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if asset.external_source_id is None:
+                row = connection.execute(
+                    f"SELECT {_ASSET_COLUMNS} FROM assets WHERE scope_id = ?"
+                    " AND content_sha256 = ? AND external_source_id IS NULL LIMIT 1",
+                    (asset.scope_id, asset.content_sha256),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    f"SELECT {_ASSET_COLUMNS} FROM assets WHERE scope_id = ? AND external_source_id = ?",
+                    (asset.scope_id, asset.external_source_id),
+                ).fetchone()
+            if row is not None:
+                return _row_to_asset(row), False
+            self._insert(connection, asset)
+        return asset, True
+
+    @staticmethod
+    def _insert(connection: sqlite3.Connection, asset: Asset) -> None:
+        connection.execute(
+            "INSERT INTO assets (id, scope_id, file_name, media_type, path, mime_type,"
+            " size_bytes, status, content_sha256, captured_at, gps_latitude, gps_longitude,"
+            " created_at, updated_at, capture_time_json,"
+            " external_source_id, metadata_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                asset.id,
+                asset.scope_id,
+                asset.file_name,
+                asset.media_type.value,
+                asset.path,
+                asset.mime_type,
+                asset.size_bytes,
+                asset.status.value,
+                asset.content_sha256,
+                asset.captured_at.isoformat() if asset.captured_at else None,
+                asset.captured_location.latitude if asset.captured_location else None,
+                asset.captured_location.longitude if asset.captured_location else None,
+                asset.created_at.isoformat(),
+                asset.updated_at.isoformat(),
+                json.dumps(dataclasses.asdict(asset.capture_time)),
+                asset.external_source_id,
+                json.dumps({"source_metadata": asset.source_metadata.to_dict()}, ensure_ascii=False),
+            ),
+        )
 
     def get(self, asset_id: str) -> Asset | None:
         with self._database.connect() as connection:
@@ -186,8 +219,8 @@ class SqliteAssetRepository:
     def find_by_hash(self, scope_id: str, content_sha256: str) -> Asset | None:
         with self._database.connect() as connection:
             row = connection.execute(
-                f"SELECT {_ASSET_COLUMNS} FROM readable_assets WHERE scope_id = ? AND "
-                f"content_sha256 = ? LIMIT 1",
+                f"SELECT {_ASSET_COLUMNS} FROM readable_assets WHERE scope_id = ?"
+                " AND content_sha256 = ? AND external_source_id IS NULL LIMIT 1",
                 (scope_id, content_sha256),
             ).fetchone()
         return _row_to_asset(row) if row else None
@@ -199,11 +232,20 @@ class SqliteAssetRepository:
                 (status.value, asset_id),
             )
 
+    def find_file_by_hash(self, content_sha256: str) -> str | None:
+        with self._database.connect() as connection:
+            row = connection.execute(
+                "SELECT path FROM assets WHERE content_sha256 = ? AND parent_asset_id IS NULL"
+                " ORDER BY created_at, id LIMIT 1",
+                (content_sha256,),
+            ).fetchone()
+        return str(row["path"]) if row else None
+
 
 _OBSERVATION_COLUMNS = (
     "id, scope_id, asset_id, source_type, captured_at, confidence, caption, place, activity,"
     " event_type, ocr_text, objects_json, clothing_json, people_json, facts_json, revision,"
-    " created_at, updated_at"
+    " created_at, updated_at, source_text"
 )
 
 
@@ -315,6 +357,7 @@ def row_to_observation(row: sqlite3.Row) -> Observation:
         people=people_names(row["people_json"]),
         facts=_json_facts(row["facts_json"]),
         revision=row["revision"],
+        source_text=row["source_text"],
     )
 
 
@@ -323,12 +366,14 @@ class SqliteObservationRepository:
         self._database = database
 
     def add(self, observation: Observation) -> None:
+        # 文本原件的观察 ID 由资产 ID 确定。并发重试保留第一次提交的观察。
+        conflict = " ON CONFLICT(id) DO NOTHING" if observation.source_type == TEXT_IMPORT_SOURCE else ""
         with self._database.connect() as connection, connection:
             connection.execute(
                 "INSERT INTO observations (id, scope_id, asset_id, source_type, captured_at,"
                 " confidence, caption, place, activity, event_type, ocr_text, objects_json,"
-                " clothing_json, people_json, facts_json, revision, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " clothing_json, people_json, facts_json, revision, created_at, updated_at, source_text)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" + conflict,
                 (
                     observation.id,
                     observation.scope_id,
@@ -351,6 +396,7 @@ class SqliteObservationRepository:
                     observation.revision,
                     observation.created_at.isoformat(),
                     observation.updated_at.isoformat(),
+                    observation.source_text,
                 ),
             )
 
@@ -417,6 +463,14 @@ class SqliteObservationRepository:
             ).fetchall()
         return [row_to_observation(row) for row in rows]
 
+    def has_source_text(self, scope_id: str) -> bool:
+        with self._database.connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM observations WHERE scope_id = ? AND source_text != '' LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+        return row is not None
+
     def enrich(self, observation_id: str, *, semantics: ObservationSemantics) -> Observation:
         """写入 VLM 语义并把 ``revision`` 加一。
 
@@ -427,6 +481,7 @@ class SqliteObservationRepository:
             connection.execute(
                 "UPDATE observations SET caption = ?, place = ?, activity = ?, event_type = ?,"
                 " ocr_text = ?, objects_json = ?, clothing_json = ?, facts_json = ?,"
+                " source_text = COALESCE(NULLIF(source_text, ''), ?),"
                 " confidence = MAX(confidence, ?), revision = revision + 1,"
                 " updated_at = datetime('now') WHERE id = ?",
                 (
@@ -438,6 +493,7 @@ class SqliteObservationRepository:
                     json.dumps(list(semantics.objects), ensure_ascii=False),
                     json.dumps(list(semantics.clothing), ensure_ascii=False),
                     json.dumps([dataclasses.asdict(item) for item in semantics.facts], ensure_ascii=False),
+                    semantics.source_text,
                     float(semantics.confidence),
                     observation_id,
                 ),

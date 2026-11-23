@@ -73,6 +73,10 @@ def audio_mime_type(file_name: str, declared: str | None) -> str:
 class AssetRepository(Protocol):
     def add(self, asset: Asset) -> None: ...
 
+    def get_or_add_text_source(self, asset: Asset) -> tuple[Asset, bool]:
+        """Return the canonical text asset and whether this call inserted it."""
+        ...
+
     def get(self, asset_id: str) -> Asset | None: ...
 
     def get_many(self, asset_ids: Sequence[str]) -> dict[str, Asset]:
@@ -88,6 +92,10 @@ class AssetRepository(Protocol):
         ...
 
     def find_by_hash(self, scope_id: str, content_sha256: str) -> Asset | None: ...
+
+    def find_file_by_hash(self, content_sha256: str) -> str | None:
+        """仅定位可复用的原件路径；相册资产和记忆仍分别创建。"""
+        ...
 
     def update_status(self, asset_id: str, status: AssetStatus) -> None: ...
 
@@ -142,6 +150,8 @@ class ObservationRepository(Protocol):
     def list_by_asset(self, asset_id: str) -> Sequence[Observation]: ...
 
     def list_scope(self, scope_id: str, *, limit: int) -> Sequence[Observation]: ...
+
+    def has_source_text(self, scope_id: str) -> bool: ...
 
     def enrich(self, observation_id: str, *, semantics: ObservationSemantics) -> Observation: ...
 
@@ -227,6 +237,7 @@ class ObservationSemantics:
     # 事实。用户裁决④选了「按 1.0 原样：模型自报」，这个字段就是那条来源。
     facts: tuple[ObservationFact, ...] = ()
     confidence: float = 0.0
+    source_text: str = ""
 
 
 class VlmObserver(Protocol):
@@ -336,10 +347,18 @@ class MediaStorage(Protocol):
 
     def read(self, asset_id: str) -> bytes: ...
 
+    def path_for(self, asset: Asset) -> Path:
+        """Return the registered original path for this asset."""
+        ...
+
     def read_asset(self, asset: Asset) -> bytes: ...
 
     def delete_assets(self, asset_ids: Sequence[str], paths: Sequence[str]) -> tuple[str, ...]:
         """Remove managed media and derivatives; return unmanaged external paths left intact."""
+        ...
+
+    def cleanup_orphans(self, referenced: set[str], cutoff: float) -> int:
+        """回收早于 cutoff 且无人引用的媒体，返回移除的资产路径数；IO 失败抛 OSError。"""
         ...
 
 

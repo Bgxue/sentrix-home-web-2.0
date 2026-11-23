@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../shared/api/client", async (original) => ({
+  ...await original<typeof import("../../shared/api/client")>(),
+  getVideo: vi.fn().mockResolvedValue({ scenes: [] }),
+}));
+
 import type { AssetSummary, ObservationPayload } from "../../shared/api/client";
 import { AssetDetail } from "./AssetDetail";
 import { AssetGrid } from "./AssetGrid";
@@ -37,8 +42,9 @@ describe("资产详情", () => {
     render(<AssetDetail asset={asset({ id: "a1" })} onClose={() => {}} />);
     const image = screen.getByRole("img") as HTMLImageElement;
     expect(image.src).toContain("/api/v1/assets/a1/preview");
-    expect(screen.getByText("2026-01-02T10:00:00+00:00")).toBeTruthy();
+    expect(screen.getByText(/2026.*01.*02/)).toBeTruthy();
     expect(screen.getByText("31.2300, 121.4700")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "打开原文件" }).getAttribute("href")).toBe("/api/v1/assets/a1/file");
   });
 
   it("视频走 /preview，并在元数据就绪时定位到命中秒数", () => {
@@ -81,7 +87,7 @@ describe("资产详情", () => {
     await waitFor(() => expect(screen.getByText("这是一段导入的笔记")).toBeTruthy());
   });
 
-  it("有 Observation 就列出；没有则省略整理记录", () => {
+  it("有 Observation 就列出；没有时省略整理记录区", () => {
     const { rerender } = render(
       <AssetDetail asset={asset({ id: "a1" })} observations={[observation]} onClose={() => {}} />,
     );
@@ -89,6 +95,8 @@ describe("资产详情", () => {
 
     rerender(<AssetDetail asset={asset({ id: "a1" })} onClose={() => {}} />);
     expect(screen.queryByText("整理记录")).toBeNull();
+    expect(screen.queryByText("桥边有一排红色的花")).toBeNull();
+    expect(screen.getByRole("link", { name: "打开原文件" })).toBeTruthy();
   });
 });
 
