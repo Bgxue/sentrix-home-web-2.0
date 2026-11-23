@@ -7,9 +7,8 @@
 2. **补全**：首轮只回了分类字段、没有任何自然语言字段时，补问一次；
 3. **中文化**：结果里出现拉丁文字时，把整包观察规范化成简体中文。
 
-**上限 3 次模型调用，串行，同一段不重试**（1.0 的 ``analyze_image`` 也是三次
-``self.chat``）。单卡 GPU 上整册导入是串行的，这个上限就是「一张图最多占用多少次
-推理」的答案。
+**上限仍为3次模型调用**，首轮失败或Caption为空时简化OCR并有限重试；
+重试、语义补全与中文化共用预算，不因重试无限延长单张图片处理。
 
 **明确不搬**（见 ``s4-deviations.md``）：
 
@@ -60,8 +59,30 @@ from sentrix.infrastructure.models.gateway import model_auth_headers
 
 log = logging.getLogger(__name__)
 
-# 1.0 ``model_clients.py:1130-1198``：首轮 + 补全 + 中文化，三段三调用。
+# 首轮、重试/补全、中文化共享三次调用预算。
 MAX_MODEL_CALLS = 3
+OCR_MAX_CHARS = 1000
+OCR_RETRY_MAX_CHARS = 250
+
+
+def _bounded_ocr(value: object) -> str:
+    """Keep source order; bound OCR and suppress runaway repeated lines/phrases."""
+    text = _text(value)
+    # Inspect a bounded prefix even if a backend ignores its output budget.
+    text = text[: OCR_MAX_CHARS * 8]
+    text = re.sub(r"(.{8,120}?)\1{2,}", r"\1", text)
+    counts: dict[str, int] = {}
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        key = " ".join(line.split())
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] <= 2:
+            lines.append(line)
+    return "\n".join(lines)[:OCR_MAX_CHARS]
+
 
 # 1.0 ``normalize_confidence(parsed.get("confidence"), 0.65)``——提示词不要求模型给
 # confidence，所以它是一个常数而不是模型输出。
@@ -82,7 +103,6 @@ OBSERVATION_CONFIDENCE = 0.65
 #: 精读的主要成本。
 IMAGE_MAX_SIDE = 1280
 
-_LANGUAGE_FIELDS = ("caption", "activity", "place", "event_type")
 _TEXT_FIELDS = ("caption", "activity", "place", "event_type", "ocr_text")
 _LIST_FIELDS = ("objects", "clothing")
 # ``facts`` 是**结构化**字段，不是字符串列表：补全那一步按 ``_COPY_FIELDS`` 逐个搬
@@ -98,7 +118,8 @@ _OBSERVE_PROMPT = """你是家庭记忆观察器。仅根据图片抽取可验�
 caption 是画面里看到什么（160 字内）；activity 是正在发生什么（40 字内）；
 place 是语义地点，例如家中客厅、餐厅、公园（40 字内）；event_type 40 字内；
 objects 是可见物品（最多 40 项）；clothing 是可见衣物（最多 12 项）；
-ocr_text 是图中文字（1000 字内）；facts 最多 8 项，仅含 subject、predicate、object、confidence。
+ocr_text 是图中文字（1000 字内），同一文字不要重复抄写，读不清不要补猜，优先完成caption；
+facts 最多 8 项，仅含 subject、predicate、object、confidence。
 caption、activity、place、event_type 必须**同时**给出自然语言描述，画面能判断时不要留空；
 确实看不清才用空字符串或空数组。"""
 
@@ -111,7 +132,14 @@ facts（最多 8 项，仅含 subject、predicate、object、confidence）。
 _CANONICAL_PROMPT = """把下面的家庭图片观察规范化为简体中文 JSON。只翻译和整理已有内容，
 不新增人物、物体、活动或事实，不猜测姓名。保留字段 caption、activity、place、event_type、
 objects、clothing、ocr_text、facts（每项仍只含 subject、predicate、object、confidence）。
+ocr_text最多1000字，已有文字不要重复输出；必须输出完整闭合JSON。
 \n原始观察："""
+
+_RETRY_RULES = f"""\n前一次未得到可用的完整画面描述，本次请简洁重新观察原图。
+优先给出非空caption（160字内），只写直接可见的信息；看不清不要编造。
+ocr_text最多{OCR_RETRY_MAX_CHARS}字，只保留最重要且能辨认的文字，不重复抄写；
+其余字段简洁填写，facts最多3项。无法辨认的OCR留空，不要让长OCR挤掉画面描述。
+只返回完整闭合的JSON对象，不输出解释或重复续写。"""
 
 
 def _shrink_image(payload: bytes, mime: str, path: Path, max_side: int) -> tuple[bytes, str]:
@@ -379,13 +407,17 @@ class OpenAIVlmObserver:
 
         parsed = self._chat(_OBSERVE_PROMPT, image)
         calls = 1
-        if parsed is None:
-            return None
-
-        if not any(_text(parsed.get(field)) for field in _LANGUAGE_FIELDS) and not parsed.get("objects"):
-            recovered = self._chat(_RECOVERY_PROMPT, image)
+        # One shared budget for retries, semantic recovery and canonicalization.
+        # A truncated first response must not bypass the recovery path entirely.
+        while (parsed is None or not _text(parsed.get("caption"))) and calls < MAX_MODEL_CALLS:
+            log.warning(
+                "观察缺少有效Caption，有限重试 path=%s attempt=%d/%d", path, calls + 1, MAX_MODEL_CALLS
+            )
+            recovered = self._chat(_RECOVERY_PROMPT + _RETRY_RULES, image)
             calls += 1
-            if recovered is not None:
+            if parsed is None:
+                parsed = recovered
+            elif recovered is not None:
                 for key in _COPY_FIELDS:
                     if recovered.get(key) not in (None, "", []):
                         parsed[key] = recovered[key]
@@ -394,6 +426,11 @@ class OpenAIVlmObserver:
                 if recovered.get("facts"):
                     parsed["facts"] = recovered["facts"]
 
+        if parsed is None or not _text(parsed.get("caption")):
+            log.warning("观察重试耗尽，保留语义失败 path=%s calls=%d", path, calls)
+            return None
+
+        parsed = {**parsed, "ocr_text": _bounded_ocr(parsed.get("ocr_text"))}
         scalar = " ".join(_text(parsed.get(field)) for field in _TEXT_FIELDS)
         if calls < MAX_MODEL_CALLS and _LATIN_RE.search(scalar):
             canonical = self._chat(_CANONICAL_PROMPT + json.dumps(parsed, ensure_ascii=False), None)
@@ -403,6 +440,7 @@ class OpenAIVlmObserver:
                     **{key: value for key, value in canonical.items() if value not in (None, "", [])},
                 }
 
+        parsed["ocr_text"] = _bounded_ocr(parsed.get("ocr_text"))
         return semantics_from_payload(parsed)
 
     def _chat(self, prompt: str, image: str | None) -> dict[str, Any] | None:

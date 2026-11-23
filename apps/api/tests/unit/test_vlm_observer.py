@@ -25,6 +25,7 @@ from sentrix.infrastructure.media.vlm_observer import (
     IMAGE_MAX_SIDE,
     MAX_MODEL_CALLS,
     OBSERVATION_CONFIDENCE,
+    OCR_MAX_CHARS,
     OpenAIVlmObserver,
     _encode_image,
     parse_json_object,
@@ -201,6 +202,88 @@ def test_a_good_first_reply_costs_exactly_one_call(image):
 
     assert semantics is not None
     assert len(observer.calls) == 1
+
+
+def test_failed_first_generation_is_retried_with_shorter_ocr(image):
+    observer = ScriptedObserver([None, {"caption": "手持纸杯站在街头", "ocr_text": "杯身文字"}])
+    semantics = observer.observe(image)
+    assert semantics is not None and semantics.caption == "手持纸杯站在街头"
+    assert len(observer.calls) == 2
+    assert "250" in observer.prompts[1]
+    assert all(call is not None for call in observer.calls)
+
+
+def test_all_failures_are_bounded_and_do_not_create_placeholder_caption(image):
+    observer = ScriptedObserver([None])
+    assert observer.observe(image) is None
+    assert len(observer.calls) == MAX_MODEL_CALLS
+
+
+def test_empty_caption_with_other_fields_still_requires_recovery(image):
+    observer = ScriptedObserver([{"objects": ["纸杯"], "activity": "手持"}, {"caption": "手持纸杯"}])
+    assert observer.observe(image).caption == "手持纸杯"
+    assert len(observer.calls) == 2
+
+
+def test_valid_ocr_is_bounded_and_repeated_lines_are_not_amplified(image):
+    observer = ScriptedObserver(
+        [{"caption": "手持纸杯", "ocr_text": "杯身文字\n" * 100 + "街头商店\n" + "不重复的长文字" * 200}]
+    )
+    semantics = observer.observe(image)
+    assert semantics is not None
+    assert len(semantics.ocr_text) <= OCR_MAX_CHARS
+    assert semantics.ocr_text.count("杯身文字") <= 2
+    assert "街头商店" in semantics.ocr_text
+
+
+def test_retry_and_canonicalization_share_the_existing_budget(image):
+    observer = ScriptedObserver([None, {"caption": "Paper cup"}, None])
+    semantics = observer.observe(image)
+    assert semantics is not None and semantics.caption == "Paper cup"
+    assert len(observer.calls) == MAX_MODEL_CALLS
+
+
+def test_canonicalization_cannot_reintroduce_unbounded_ocr(image):
+    observer = ScriptedObserver(
+        [
+            {"caption": "Paper cup", "ocr_text": "海报文字\n" * 500},
+            {"caption": "手持纸杯", "ocr_text": "重复的海报文字\n" * 500},
+        ]
+    )
+    semantics = observer.observe(image)
+    assert semantics is not None and len(semantics.ocr_text) <= OCR_MAX_CHARS
+    assert semantics.ocr_text.count("重复的海报文字") <= 2
+    assert len(json.loads(observer.prompts[1].split("原始观察：", 1)[1])["ocr_text"]) <= OCR_MAX_CHARS
+
+
+def test_nonrepeating_ocr_is_also_capped_without_losing_caption(image):
+    text = "".join(chr(0x4E00 + n) for n in range(OCR_MAX_CHARS + 200))
+    observer = ScriptedObserver([{"caption": "展板", "ocr_text": text}])
+    semantics = observer.observe(image)
+    assert semantics is not None and semantics.caption == "展板"
+    assert semantics.ocr_text == text[:OCR_MAX_CHARS]
+
+
+def test_http_truncation_retries_instead_of_publishing_incomplete_content(endpoint, image, monkeypatch):
+    import httpx
+
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(kwargs["json"])
+        payload = (
+            {"choices": [{"message": {"content": '{"caption":"截断前的片段"}'}, "finish_reason": "length"}]}
+            if len(calls) == 1
+            else {
+                "choices": [{"message": {"content": '{"caption":"街头手持纸杯"}'}, "finish_reason": "stop"}]
+            }
+        )
+        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("sentrix.infrastructure.media.vlm_observer.httpx.post", post)
+    semantics = OpenAIVlmObserver(endpoint, ServedModel(endpoint)).observe(image)
+    assert semantics is not None and semantics.caption == "街头手持纸杯"
+    assert len(calls) == 2
 
 
 def test_a_classification_only_reply_triggers_the_recovery_call(image):

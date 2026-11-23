@@ -17,10 +17,15 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import math
 import subprocess
 import uuid
+from fractions import Fraction
 from pathlib import Path
 
+from sentrix.infrastructure.media.ffprobe import run_ffprobe
 from sentrix.infrastructure.persistence.database import Database
 from sentrix.infrastructure.persistence.media_barrier import publish_media_file
 
@@ -31,6 +36,64 @@ FRAME_QUALITY = 2
 # 抽一帧是「seek + 解一帧」，与转码整条视频不是一个量级。给 5 分钟是给大文件
 # （数 GB 的 mov、网络盘）留余量，不是预期耗时。
 KEYFRAME_TIMEOUT_S = 300
+log = logging.getLogger(__name__)
+
+
+def _last_frame_timestamp(source: Path, requested: float) -> float | None:
+    """Only recover an end-of-video request; never replace an ordinary scene by the tail."""
+    try:
+        metadata = run_ffprobe(source, retries=0)
+        stream = next(s for s in metadata.get("streams", []) if s.get("codec_type") == "video")
+        duration = float(stream.get("duration") or metadata.get("format", {}).get("duration") or 0)
+        rate = float(Fraction(stream.get("avg_frame_rate") or "0/1"))
+        if rate <= 0:
+            rate = float(Fraction(stream.get("r_frame_rate") or "0/1"))
+        if not math.isfinite(duration) or not math.isfinite(rate) or duration <= 0 or rate <= 0:
+            return None
+        # Two frame intervals cover nominal FPS/PTS drift without changing distant scenes.
+        if not duration - 2 / rate <= requested <= duration + 1 / rate:
+            return None
+        start = float(stream.get("start_time") or 0)
+        process = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-read_intervals",
+                f"{max(0.0, start + duration - max(1.0, 2 / rate)):.9f}%",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "json",
+                str(source),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=KEYFRAME_TIMEOUT_S,
+        )
+        if process.returncode:
+            return None
+        timestamps = [
+            float(frame["best_effort_timestamp_time"]) - start
+            for frame in json.loads(process.stdout).get("frames", [])
+            if "best_effort_timestamp_time" in frame
+        ]
+        return max((t for t in timestamps if math.isfinite(t) and 0 <= t < duration), default=None)
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        ZeroDivisionError,
+        StopIteration,
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        log.warning("Could not locate last video frame: %s", source, exc_info=True)
+        return None
 
 
 class FfmpegVideoKeyframeExtractor:
@@ -47,11 +110,34 @@ class FfmpegVideoKeyframeExtractor:
         位置，比全程解码快几个数量级，而结果仍是准确的（不是「最近的关键帧」）。
         ``-frames:v 1`` 保证只写一帧就退出。
         """
-        target = self._root / asset_id / "scenes" / f"{scene_index:03d}" / "kf_0001.jpg"
-        final_target = target
-        if self._database is not None:
-            target = target.with_name(f".pending-{uuid.uuid4().hex}.jpg")
+        final_target = self._root / asset_id / "scenes" / f"{scene_index:03d}" / "kf_0001.jpg"
+        target = final_target.with_name(f".pending-{uuid.uuid4().hex}.jpg")
         target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            process = self._extract_at(source, target, timestamp_sec)
+            if process.returncode or not target.is_file() or not target.stat().st_size:
+                last = _last_frame_timestamp(source, timestamp_sec)
+                if last is not None:
+                    log.warning(
+                        "Retrying video tail asset=%s requested=%.9f last_pts=%.9f",
+                        asset_id,
+                        timestamp_sec,
+                        last,
+                    )
+                    target.unlink(missing_ok=True)
+                    process = self._extract_at(source, target, last)
+            if process.returncode or not target.is_file() or not target.stat().st_size:
+                raise RuntimeError(process.stderr.strip()[-1000:] or "ffmpeg keyframe extraction failed")
+            if self._database is not None:
+                publish_media_file(self._database, asset_id, target, final_target)
+            else:
+                target.replace(final_target)
+            return final_target
+        finally:
+            target.unlink(missing_ok=True)
+
+    @staticmethod
+    def _extract_at(source: Path, target: Path, timestamp_sec: float) -> subprocess.CompletedProcess[str]:
         process = subprocess.run(
             [
                 "ffmpeg",
@@ -59,7 +145,7 @@ class FfmpegVideoKeyframeExtractor:
                 "-v",
                 "error",
                 "-ss",
-                f"{float(timestamp_sec):.3f}",
+                f"{float(timestamp_sec):.9f}",
                 "-i",
                 str(source),
                 "-frames:v",
@@ -69,6 +155,8 @@ class FfmpegVideoKeyframeExtractor:
                 # 资料库预览正是直接拿这张 JPEG。按 SAR 展开到显示宽度再标记方像素。
                 "-vf",
                 "scale=iw*sar:ih,setsar=1",
+                "-pix_fmt",
+                "yuvj420p",
                 "-q:v",
                 str(FRAME_QUALITY),
                 str(target),
@@ -78,10 +166,4 @@ class FfmpegVideoKeyframeExtractor:
             text=True,
             timeout=KEYFRAME_TIMEOUT_S,
         )
-        # 不只看返回码：ffmpeg 有些失败形态（写不出文件）返回 0。两个都判，
-        # 与 ``transcode_to_h264`` 同一条口径。
-        if process.returncode or not target.is_file():
-            raise RuntimeError(process.stderr.strip()[-1000:] or "ffmpeg keyframe extraction failed")
-        if self._database is not None:
-            publish_media_file(self._database, asset_id, target, final_target)
-        return final_target
+        return process
