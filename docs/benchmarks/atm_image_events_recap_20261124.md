@@ -83,7 +83,9 @@ API：`GET /api/v1/timeline/recaps?scope_id=...&limit=31`，只交付当前仍�
 
 ## 完整运行与恢复
 
-小测验收记录：`small_acceptance.json`，accepted=true。完整运行控制器为 `run_full.py`；先 full 建库并测 image-main，成功后 image-hard 使用同一 scope 执行 reuse，不重复建库。各 run ID、阶段与当前进度持久化到 `full_status.json`，答卷保存在 results-full。启动和状态以该文件及服务实际活动为准，不把排队当完成。
+小测验收记录：`small_acceptance.json`，accepted=true。代码提交 `71a9c5b5`。
+
+已通过真实 API 提交完整主集任务：`20261124-102934-atm-image-events-full-current-f08645`，scope=`PhotoBench-20261124-102949-atm-image-events-full-current`。入口 http://127.0.0.1:8775 。这是正在进行的运行，不是最终成绩。完整运行控制器为 `run_full.py`；先 full 建库并测 image-main，成功后 image-hard 使用同一 scope 执行 reuse，不重复建库。各 run ID、阶段与当前进度持久化到 `full_status.json`，答卷保存在 results-full。启动和状态以该文件及服务实际活动为准，不把排队当完成。
 
 每 30 秒检查任务和磁盘；可用空间低于 3 GiB 时请求取消并持久化 blocked，不擅自删除旧数据。不凭终端进程存在推断任务健康。失败后保留数据库、检查点与错误，禁止重复启动控制器覆盖同一状态。
 
