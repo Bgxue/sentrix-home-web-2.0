@@ -12,6 +12,6 @@
 
 实验根 data/experiments/atm-image-events-20261124。small_acceptance.json accepted=true。full数据包3759照片、image-main581题、image-hard17题；已知坏引用500f1059...排除，所有副本校验哈希。ATM原始资料不改。
 
-完整运行已提交（代码71a9c5b5）：main run=20261124-102934-atm-image-events-full-current-f08645，scope=PhotoBench-20261124-102949-atm-image-events-full-current，控制器PID91343。核对 run_full.py 的 full_status.json 及真实 run.json，不把pending当完成。独立 API8195/PhotoBench8775，memory-full/results-full；先主集full再Hard reuse同scope。不要覆盖已存在full_status.json或重复启动。低磁盘3GiB控制器会请求取消并blocked。启动后将实际runID补到报告和此处。
+完整运行已提交（代码71a9c5b5）：main run=20261124-103412-atm-image-events-full-current-4323e6，控制器PID92166，scope读full_status.json。首次f08645因开发目录无build-info而版本校验失败，0资产，已保留审计；重启仅新8195/8775，使用release-d7dcc09e+build-info.json不可变代码与config-full隔离配置，不绕过校验。核对 run_full.py 的 full_status.json 及真实 run.json，不把pending当完成。独立 API8195/PhotoBench8775，memory-full/results-full；先主集full再Hard reuse同scope。不要覆盖已存在full_status.json或重复启动。低磁盘3GiB控制器会请求取消并blocked。启动后将实际runID补到报告和此处。
 
 运行中旧8191/8192/8193、8772/8773以及远端100/153都不切换。新小测8194/8774保留；模型8100、BGE8101、CLIP8103共用本机端点。语音8107未运行，只记录，不影响本次纯图片与文字QA。只models/geo资源共享，业务存储独立。

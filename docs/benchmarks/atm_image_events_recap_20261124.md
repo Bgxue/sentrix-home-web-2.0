@@ -83,9 +83,14 @@ API：`GET /api/v1/timeline/recaps?scope_id=...&limit=31`，只交付当前仍�
 
 ## 完整运行与恢复
 
-小测验收记录：`small_acceptance.json`，accepted=true。代码提交 `71a9c5b5`。
+首次完整启动 f08645 在模型/产品版本校验阶段失败，尚未导入任何图片。原因是开发目录没有 build-info.json；产品只读取构建清单，不读取 SENTRIX_BUILD_REVISION 环境变量，而 PhotoBench 已预期具体提交号。保留失败 run 及 full_status-attempt1-version-mismatch.json，没有绕过校验。
 
-已通过真实 API 提交完整主集任务：`20261124-102934-atm-image-events-full-current-f08645`，scope=`PhotoBench-20261124-102949-atm-image-events-full-current`。入口 http://127.0.0.1:8775 。这是正在进行的运行，不是最终成绩。完整运行控制器为 `run_full.py`；先 full 建库并测 image-main，成功后 image-hard 使用同一 scope 执行 reuse，不重复建库。各 run ID、阶段与当前进度持久化到 `full_status.json`，答卷保存在 results-full。启动和状态以该文件及服务实际活动为准，不把排队当完成。
+修正方式：从 d7dcc09e 已提交代码导出独立 release-d7dcc09e，生成真实构建清单，产品和 PhotoBench 使用同一代码副本与 PYTHONPATH。配置也独立复制到 config-full（凭据文件600），明确 split_text_image、模型地址和产品地址。只重启本次8195/8775，不改旧服务或主工作区构建版本。后续主工作区修改不影响这份运行代码。
+
+
+小测验收记录：`small_acceptance.json`，accepted=true。业务代码提交 `71a9c5b5`；完整运行使用包含该代码及报告的不可变代码副本 `release-d7dcc09e`。
+
+已通过真实 API 提交完整主集任务：`20261124-103412-atm-image-events-full-current-4323e6`，`scope=PhotoBench-20261124-103437-atm-image-events-full-current`。入口 http://127.0.0.1:8775 。已实测 model_deploy=done，gamma_sync.ok=true，产品报告构建版本 d7dcc09e，与预期一致；随后进入 photo_import。真实小测 trace 中也已确认 daily_recaps 进入检索结果和模型可见投影。这是正在进行的运行，不是最终成绩。完整运行控制器为 `run_full.py`；先 full 建库并测 image-main，成功后 image-hard 使用同一 scope 执行 reuse，不重复建库。各 run ID、阶段与当前进度持久化到 `full_status.json`，答卷保存在 results-full。启动和状态以该文件及服务实际活动为准，不把排队当完成。
 
 每 30 秒检查任务和磁盘；可用空间低于 3 GiB 时请求取消并持久化 blocked，不擅自删除旧数据。不凭终端进程存在推断任务健康。失败后保留数据库、检查点与错误，禁止重复启动控制器覆盖同一状态。
 
