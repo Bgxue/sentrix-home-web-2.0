@@ -225,6 +225,12 @@ def build_media_postprocess(container: Container) -> Callable[[str, int], list[s
                     _progress(scope_id, generation, done, total)
         if summary_failed:
             failures.append("event_summary")
+        from sentrix.bootstrap.recap_wiring import refresh_daily_recaps
+
+        _stage(scope_id, generation, "daily_recaps")
+        recap_result = refresh_daily_recaps(container, scope_id)
+        if recap_result["failed"]:
+            failures.append("daily_recaps")
         _stage(scope_id, generation, "family_graph")
         if not _run_family_graph(container, scope_id):
             failures.append("family_graph")
@@ -439,6 +445,25 @@ def _build_importer(
 
     def assign_active(observation: Observation) -> str:
         with container.database.asset_commit(observation.asset_id):
+            asset = container.asset_repository.get(observation.asset_id)
+            if (
+                container.settings.image_event_strategy == "spacetime"
+                and asset is not None
+                and asset.media_type is MediaType.IMAGE
+                and asset.parent_asset_id is None
+                and asset.derived_kind is None
+            ):
+                from sentrix.domain.memories.spacetime import PhotoEventPolicy
+                from sentrix.infrastructure.persistence.repositories.photo_events import SqlitePhotoEvents
+
+                return SqlitePhotoEvents(
+                    container.database,
+                    PhotoEventPolicy(
+                        container.settings.image_event_gap_minutes,
+                        container.settings.image_event_radius_m,
+                        container.settings.image_event_max_span_minutes,
+                    ),
+                ).assign(observation)
             return _event_id(assigner, observation)
 
     return ImportAssets(

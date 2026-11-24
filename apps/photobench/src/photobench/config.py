@@ -92,6 +92,11 @@ def _sentrix_environment() -> tuple[tuple[str, str], ...]:
         # PhotoBench may restart the local API when a benchmark selects a new
         # VLM. Preserve this worktree's data root and import executor mode so a
         # restart never falls back to an empty default database.
+        "SENTRIX_IMAGE_EVENT_STRATEGY",
+        "SENTRIX_IMAGE_EVENT_GAP_MINUTES",
+        "SENTRIX_IMAGE_EVENT_RADIUS_M",
+        "SENTRIX_IMAGE_EVENT_MAX_SPAN_MINUTES",
+        "SENTRIX_DAILY_RECAPS_ENABLED",
         "SENTRIX_DATA_DIR",
         "SENTRIX_EXPERIENCE_MODE",
         "SENTRIX_API_PORT",

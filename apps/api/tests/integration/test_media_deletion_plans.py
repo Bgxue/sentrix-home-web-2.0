@@ -669,7 +669,16 @@ def test_tombstones_backfill_existing_phase2_without_business_modifications(tmp_
     with database.connect() as c:
         original = tuple(c.execute("SELECT * FROM assets WHERE id='a'").fetchone())
     upgraded = Database(database.path, current)
-    assert upgraded.migrate() == ["0035", "0036", "0037", "0038", "0039"]
+    assert upgraded.migrate() == [
+        "0035_media_deletion_plans",
+        "0035_person_name_sync",
+        "0036_media_reconciliation",
+        "0036_person_appearance_jobs",
+        "0037",
+        "0038",
+        "0039",
+        "0041",
+    ]
     with upgraded.connect() as c:
         assert tuple(c.execute("SELECT * FROM assets WHERE id='a'").fetchone()) == original
         assert {(r["kind"], r["object_id"]) for r in c.execute("SELECT * FROM media_tombstones")} == {

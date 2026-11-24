@@ -29,7 +29,7 @@ import dataclasses
 import logging
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -253,6 +253,7 @@ class AssistantToolbox:
         events: EventRepository | None = None,
         limits: ToolLimits | None = None,
         spaces: SpaceRepository | None = None,
+        daily_recaps: Callable[[str, list[str]], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._limits = limits or ToolLimits()
         self._retrieval = retrieval
@@ -261,6 +262,7 @@ class AssistantToolbox:
         self._people = people
         self._memory_facts = memory_facts
         self._spaces = spaces
+        self._daily_recaps = daily_recaps
         # 照片的**行政地点**（导入期由 EXIF GPS 反解而来）。preview 的 ``place``
         # 必须取这一份而不是 ``observations.place``——理由见 ``_place_label``。
         self._asset_places = asset_places
@@ -637,6 +639,22 @@ class AssistantToolbox:
             observation.update(extra)
         if people_by_asset:
             observation["people_by_asset"] = people_by_asset
+        if self._daily_recaps is not None and preview:
+            recaps = self._daily_recaps(result_set.scope_id, [entry.asset_id for entry in page.entries])
+            observation["daily_recaps"] = recaps
+            model_visible["daily_recaps"] = [
+                {
+                    "date": r["local_date"],
+                    "title": r["title"],
+                    "summary": r["summary"],
+                    "evidence_handles": [
+                        entry.handle for entry in page.entries if entry.asset_id in r["source_asset_ids"]
+                    ],
+                    "missing_caption_count": r["missing_caption_count"],
+                    "kind": "derived_daily_recap",
+                }
+                for r in recaps
+            ]
         return ToolOutcome(observation=observation, model_visible=model_visible)
 
     def _place_label(self, asset_id: str) -> str:

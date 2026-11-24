@@ -156,12 +156,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         lambda: build_rebuilder(app.state.container),
         lambda: advance_library_deletion(app.state.container),
     )
+    from sentrix.bootstrap.recap_wiring import DailyRecapWorker
+
+    app.state.daily_recap_worker = DailyRecapWorker(app.state.container)
     executors = [
         executor
         for executor in (
             getattr(app.state, "import_executor", None),
             getattr(app.state, "turn_executor", None),
             app.state.media_rebuild_worker,
+            app.state.daily_recap_worker,
             getattr(app.state, "person_name_sync_executor", None),
             getattr(app.state, "appearance_sampling_executor", None),
         )

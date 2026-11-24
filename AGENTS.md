@@ -32,3 +32,5 @@
 | ID | 任务方向 | 状态 | 最近更新 | 一句话范围 | 记录文档 |
 |---|---|---|---|---|---|
 | T006 | PhotoBench 2.0 跨平台集成 | 进行中 | 2026-11-20 | Sentrix前端191项通过；Qwen已验收，Q4/豆包原监控保持 | [HANDOFF/T006-mainline-shared-media.md](HANDOFF/T006-mainline-shared-media.md) |
+
+- 本机T007：图片30分钟时空事件＋每日Recap，先小验证再3759图/581主集＋17Hard；main已合入240208ec，原487任务保持暂停，见[HANDOFF/T007-image-events-daily-recap.md](HANDOFF/T007-image-events-daily-recap.md)。

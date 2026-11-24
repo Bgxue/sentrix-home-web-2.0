@@ -324,6 +324,9 @@ def _execute_import(
     refresh_seconds = time.perf_counter() - refresh_started
     memory_graph_started = time.perf_counter()
     refresh_memory_graph(container, request.scope_id)
+    from sentrix.bootstrap.recap_wiring import refresh_daily_recaps
+
+    refresh_daily_recaps(container, request.scope_id)
     memory_graph_seconds = time.perf_counter() - memory_graph_started
     # **顺序照 1.0**：``pipeline.py:733-734`` 是先 family 后 person-insights。
     if tracker:
@@ -509,6 +512,15 @@ def _execute_pipeline(
             timings["memory_graph"] = round(time.perf_counter() - graph_started, 3)
             timings["causal_graph"] = graph.causal_seconds if graph is not None else 0.0
 
+            from sentrix.bootstrap.recap_wiring import refresh_daily_recaps
+
+            recap_started = time.perf_counter()
+            with stage_timings.measure("daily_recaps"):
+                recaps = refresh_daily_recaps(container, request.scope_id)
+            timings["daily_recaps"] = round(time.perf_counter() - recap_started, 3)
+            if recaps["failed"]:
+                raise ValueError("daily recap generation incomplete; persistent jobs retained")
+
             family_started = time.perf_counter()
             with stage_timings.measure("family_graph"):
                 family_graph = _maybe_run_family_graph(container, request.scope_id)
@@ -642,3 +654,13 @@ async def cancel_import(operation_id: str, request: Request) -> OperationCancell
     except KeyError:
         raise HTTPException(status_code=404, detail="import not owned by this process") from None
     return OperationCancellationResponse.model_validate({**result, "operation_id": operation_id})
+
+
+@router.get("/timeline/recaps")
+def list_daily_recaps(
+    request: Request, scope_id: str, limit: int = Query(default=31, ge=1, le=366)
+) -> dict[str, object]:
+    from sentrix.infrastructure.persistence.repositories.daily_recaps import SqliteDailyRecaps
+
+    container = get_container(request)
+    return {"items": SqliteDailyRecaps(container.database).valid(scope_id, limit=limit)}

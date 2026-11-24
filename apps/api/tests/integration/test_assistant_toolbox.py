@@ -1119,3 +1119,22 @@ def test_memory_facts_rejects_a_person_that_was_never_confirmed(toolbox):
 
     assert outcome.failure_reason == "person_not_named_in_current_album"
     assert outcome.model_visible["status"] == "unresolved_person"
+
+
+def test_daily_recap_supplement_keeps_internal_provenance_private(toolbox):
+    build, _ = toolbox
+    build._daily_recaps = lambda scope, ids: [
+        {
+            "local_date": "2019-08-01",
+            "title": "海边记录",
+            "summary": "照片记录了海边活动。",
+            "source_asset_ids": ["asset_0"],
+            "missing_caption_count": 0,
+        }
+    ]
+    outcome = run(toolbox, "search_memories", query="海边")
+    assert outcome.observation["daily_recaps"][0]["source_asset_ids"] == ["asset_0"]
+    recap = outcome.model_visible["daily_recaps"][0]
+    assert recap["kind"] == "derived_daily_recap"
+    assert recap["evidence_handles"] == ["photo_1"]
+    assert "asset_0" not in str(recap)

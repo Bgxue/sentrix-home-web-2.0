@@ -148,6 +148,8 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
             max_inspections=REASONING_PROFILE.max_inspections,
             wall_time_s=max(profile.wall_time_s, REASONING_PROFILE.wall_time_s),
         )
+    from sentrix.infrastructure.persistence.repositories.daily_recaps import SqliteDailyRecaps
+
     toolbox = AssistantToolbox(
         retrieval=build_retrieve_evidence(container),
         assets=container.asset_repository,
@@ -164,6 +166,9 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
         person_crops=container.person_crop_renderer,
         events=container.event_repository,
         asset_places=container.asset_place_repository,
+        daily_recaps=SqliteDailyRecaps(container.database).related
+        if container.settings.daily_recaps_enabled
+        else None,
         limits=_tool_limits(container),
     )
     return RunTurn(

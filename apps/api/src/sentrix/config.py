@@ -29,6 +29,11 @@ class Settings(BaseSettings):
         default="CUDAExecutionProvider,CPUExecutionProvider", validation_alias="RETINAFACE_PROVIDERS"
     )
     data_dir: Path = Field(default=Path("data"))
+    image_event_strategy: Literal["legacy", "spacetime"] = "legacy"
+    image_event_gap_minutes: float = Field(default=30, gt=0)
+    image_event_radius_m: float = Field(default=200, gt=0)
+    image_event_max_span_minutes: float = Field(default=120, gt=0)
+    daily_recaps_enabled: bool = False
     document_tokenizer_path: str = ""
     document_chunk_tokens: int = Field(default=2048, ge=128)
 
