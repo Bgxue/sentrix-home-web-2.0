@@ -107,3 +107,11 @@ API：`GET /api/v1/timeline/recaps?scope_id=...&limit=31`，只交付当前仍�
 修复提交10edf3b9已部署到独立release-10edf3b9；真实失败证据使用schema生成验证通过（6.57秒）。补跑控制器run_recovery_continue.py正在使用原pipeline_asset_ids执行finalize，尚未启动新QA。恢复最初空检查点被安全拒绝，已按原3759项检查点重试，没有移除校验。最近554/625完成，70pending/1running，无新失败。大日期有多批次请求。
 
 原库备份before-recap-repair-20261126.db，任务快照与调用审计保留；repair-source-invariants.json验证3759资产、3759观察、753人脸实例的全行哈希与备份一致。实时状态与后续QA ID见recovery_status.json。此处记录启动和已核验进度，不代表补跑已经全部完成。
+
+### QA接续修复
+
+直接reuse的400由旧scope_build=incomplete历史记录触发。通过已有resume finish_incomplete_build安全恢复检查点，随后发现参与者刷新只增加event_revision，触发整批Recap过期。625天完整证据对比证明除该版本号外全部字段一致。592条pending结果按已有最终调用审计恢复，逐条通过当前完整证据fingerprint、scope暂停和任务CAS检查；running任务不覆盖，恢复明细持久化。恢复后625/625完成，run 20261126-144903-atm-image-events-full-current-resume-afa725已进入qa_eval，581题主集；不是重新导入图片。
+
+代码修复一：1694374c的复用逻辑选择同scope最新构建记录，保留最新incomplete和嵌入不匹配的拒绝规则，92项测试通过；活动主集期间不更新PhotoBench，待空闲后再部署并启动Hard。
+
+代码修复二：Recap按实际输入内容判断变更，忽略通用event_revision但保留完整来源、观察revision、scope代次与事件实际文本；兼容旧哈希证据比较。22项专项通过。该后续产品补丁未热部署到当前QA，当前API仍使用原严格fingerprint。

@@ -44,8 +44,12 @@ class SqliteDailyRecaps:
 
     @staticmethod
     def fingerprint(snapshot: dict[str, Any]) -> str:
+        meaningful = dict(
+            snapshot,
+            sources=[{k: v for k, v in row.items() if k != "event_revision"} for row in snapshot["sources"]],
+        )
         return hashlib.sha256(
-            json.dumps(snapshot, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            json.dumps(meaningful, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()
 
     def queue(self, scope_id: str) -> int:
@@ -69,6 +73,18 @@ class SqliteDailyRecaps:
                 old = c.execute(
                     "SELECT * FROM daily_recaps WHERE scope_id=? AND local_date=?", (scope_id, day)
                 ).fetchone()
+                if (
+                    old
+                    and old["status"] == "completed"
+                    and self.fingerprint(json.loads(old["evidence_json"])) == fp
+                ):
+                    if old["evidence_fingerprint"] != fp:
+                        c.execute(
+                            "UPDATE daily_recaps SET evidence_fingerprint=?,evidence_json=?,"
+                            "generation=generation+1 WHERE id=? AND status='completed'",
+                            (fp, json.dumps(evidence, ensure_ascii=False), old["id"]),
+                        )
+                    continue
                 if old and old["evidence_fingerprint"] == fp:
                     continue
                 now = datetime.now(UTC).isoformat()
@@ -182,7 +198,10 @@ class SqliteDailyRecaps:
             if days is not None and r["local_date"] not in days:
                 continue
             snap = self.snapshot(scope_id, r["local_date"])
-            if self.fingerprint(snap) != r["evidence_fingerprint"]:
+            current_fp = self.fingerprint(snap)
+            if current_fp != r["evidence_fingerprint"] and current_fp != self.fingerprint(
+                json.loads(r["evidence_json"])
+            ):
                 continue
             sources = snap["sources"]
             r.pop("evidence_json", None)

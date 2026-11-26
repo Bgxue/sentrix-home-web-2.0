@@ -33,3 +33,9 @@ repair-source-invariants.json已核验assets3759、observations3759、face_insta
 14:45核625/625Recap完成，finalize无failures，但直接reuse遭400 selected scope has an incomplete build。使用已有resume API finish_incomplete_build=true+product_build_revision=10edf3b9，经原3759检查点恢复构建状态。新run=20261126-144903-atm-image-events-full-current-resume-afa725，原scope不变，当前pipeline_processing校验后自动QA。
 
 新增最小修复：reuse只检查同scope最新构建记录；新成功恢复可以替代旧incomplete，新incomplete仍不得回退旧ready。92项suites测试通过。活动8775暂不切换，补丁待该主集运行完成且API空闲后部署到独立代码副本，只重启PhotoBench，再起17题Hard。原产品8195继续10edf3b9。旧RunStore.load_entry协议mypy报错仍存在，与本次修改无关。
+
+复用状态修复提交1694374c，92项suites测试通过；不在活动运行中部署。watch_qa_then_hard.py控制器PID67301跟随主集resume-afa725，实时同步qa_continuation_status.json/full_status.json/recovery_status.json。主集结束且GET active-work.work为空后，仅重启PhotoBench8775到release-1694374c，再起17题Hard，产品API8195维持10edf3b9。不要重复启动此监控或误停产品API。最近主集pipeline_processing stage=finalizing，3759 processed、0pending/failed，625Recap完成，尚无QA答卷。进入qa_eval后再向用户确认已实际答题。
+
+15点续：发现参与者刷新增加events.revision导致625个Recap仅因无关版本号变化重新排队。逐日对比备份与当前持久证据，625/625除event_revision外的所有字段完全相等。对pending中的592条，使用06:28UTC前（首次625/625已校验完成）的原最终模型调用审计，经严格当前完整fingerprint/暂停状态/任务CAS校验恢复，日志recap-verified-audit-restoration.json；未覆盖running任务。625条已全部完成，主集resume-afa725已实际进入qa_eval，无fatal_error。
+
+后续源代码补齐：Recap证据哈希只忽略未被模型使用的通用event_revision；保留scope代次、paused、全部来源、观察revision及事件标题/摘要/类型等实际内容。兼容旧哈希的完整evidence_json比较，无内容变化时不重新调用模型。内容变化仍失效。专项22项通过。这个后续产品补丁未在活动QA期间热部署；当前API10edf3b9使用严格旧哈希和经过审计恢复的当前有效625条，勿切服务。

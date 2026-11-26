@@ -293,3 +293,21 @@ def test_finalize_preserves_complete_event_revision(db):
     )
     assert summarizer.execute_if_pending(eid).revision == done.revision
     assert model.calls == 0
+
+
+def test_revision_only_event_refresh_preserves_recap_but_content_change_invalidates(db):
+    from sentrix.infrastructure.persistence.repositories.events import SqliteEventRepository
+
+    eid = SqlitePhotoEvents(db).assign(add(db, "revision_only"))
+    repo = SqliteDailyRecaps(db)
+    model = Model()
+    BuildDailyRecaps(repo, model).execute("s")
+    with db.connect() as c, c:
+        c.execute("UPDATE events SET revision=revision+1 WHERE id=?", (eid,))
+    assert repo.valid("s")
+    assert BuildDailyRecaps(repo, model).execute("s")["completed"] == 0
+    assert model.calls == 1
+    SqliteEventRepository(db).apply_summary(
+        eid, title="新标题", summary="新的事件信息", activity="活动", event_type="事件"
+    )
+    assert repo.valid("s") == []
