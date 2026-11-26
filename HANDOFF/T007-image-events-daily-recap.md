@@ -15,3 +15,15 @@
 完整运行已提交（代码71a9c5b5）：main run=20261124-103412-atm-image-events-full-current-4323e6，控制器PID92166，scope读full_status.json。首次f08645因开发目录无build-info而版本校验失败，0资产，已保留审计；重启仅新8195/8775，使用release-d7dcc09e+build-info.json不可变代码与config-full隔离配置，不绕过校验。核对 run_full.py 的 full_status.json 及真实 run.json，不把pending当完成。独立 API8195/PhotoBench8775，memory-full/results-full；先主集full再Hard reuse同scope。不要覆盖已存在full_status.json或重复启动。低磁盘3GiB控制器会请求取消并blocked。启动后将实际runID补到报告和此处。
 
 运行中旧8191/8192/8193、8772/8773以及远端100/153都不切换。新小测8194/8774保留；模型8100、BGE8101、CLIP8103共用本机端点。语音8107未运行，只记录，不影响本次纯图片与文字QA。只models/geo资源共享，业务存储独立。
+
+## 2026-11-26 修复与补跑（活动中，勿重启）
+
+用户明确授权修复daily recap generation incomplete并补跑。修复提交10edf3b9：JSON Schema、明确title/summary文本兼容、有界格式重试；finalize/recover保留已完成事件摘要revision。专项及事件/流水线/路由回归通过；真实原始失败证据schema调用通过（6.57秒）。
+
+已停止并更新本次空闲8195/8775，其他服务不动。代码副本release-10edf3b9，配置config-full.product_build_revision同步。数据库备份before-recap-repair-20261126.db（684MB），失败73条快照recap-failed-jobs-before-repair.json，原失败run不覆盖，调用审计保留。只将失败73条任务generation+1并重置尝试数；552条完成任务不动。
+
+首次finalize空asset_ids被安全校验拒绝，已保留recovery_status-checkpoint-rejected.json；现使用原run.pipeline_asset_ids全部3759条，通过run_recovery_continue.py控制器PID46476持续执行真实/pipeline/finalize。不要再次重排或启动新的finalize，不要重启活动API。原repair worker仍在，advisory lock保证与finalize不重复模型调用。
+
+进度读recovery_status.json/full_status.json及SQLite daily_recaps。最近554/625已完成（修复后2条），70pending/1running，暂无新失败。大日期需多次分批调用，不把多次daily_recap_calls误当同一任务重复执行。完成625后控制器验证FK、integrity及来源数量、GET有效Recap，再启动581题reuse QA，成功后17题Hard复用同scope。
+
+repair-source-invariants.json已核验assets3759、observations3759、face_instances753全行哈希与备份完全一致。不得恢复旧487人物QA。原full失败记录4323e6仍保留；新QA run尚未创建，创建后读recovery_status.json.main_run_id，不误报QA已开始。

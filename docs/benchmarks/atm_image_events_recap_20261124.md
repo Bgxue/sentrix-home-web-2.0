@@ -103,3 +103,7 @@ API：`GET /api/v1/timeline/recaps?scope_id=...&limit=31`，只交付当前仍�
 修复：优先复用 StructuredChatModel 的 JSON Schema 约束；只兼容明确的两字段 title:/summary: 文本，不猜补任意损坏JSON。格式无效或截断时基于相同原始证据进行一次有界再生成，调用逐次留痕。恢复最终后处理时保留已完成事件摘要及revision，避免1838个事件重写后使552个已完成Recap全部失效。正常主动事件总结仍可重新执行。
 
 补跑只重排失败Recap：先备份数据库与73行任务快照，递增任务代次后重置重试额度；原调用审计不删除。调用真实pipeline/finalize补齐后处理，验证625项当前有效、源记录不变及数据库完整性，随后同scope进行581题QA和17题Hard，不重新处理3759张图片。
+
+修复提交10edf3b9已部署到独立release-10edf3b9；真实失败证据使用schema生成验证通过（6.57秒）。补跑控制器run_recovery_continue.py正在使用原pipeline_asset_ids执行finalize，尚未启动新QA。恢复最初空检查点被安全拒绝，已按原3759项检查点重试，没有移除校验。最近554/625完成，70pending/1running，无新失败。大日期有多批次请求。
+
+原库备份before-recap-repair-20261126.db，任务快照与调用审计保留；repair-source-invariants.json验证3759资产、3759观察、753人脸实例的全行哈希与备份一致。实时状态与后续QA ID见recovery_status.json。此处记录启动和已核验进度，不代表补跑已经全部完成。
