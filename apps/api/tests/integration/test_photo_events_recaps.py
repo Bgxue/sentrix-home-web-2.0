@@ -238,3 +238,58 @@ def test_crashed_claim_recovers_and_old_attempt_cannot_overwrite(db):
     assert not repo.publish(old, "旧的回顾", "不应覆盖", "test")
     repo.fail(old, "old worker failure")
     assert reopened.valid("s")[0]["title"] == "新的回顾"
+
+
+def test_recap_explicit_plain_fields_are_preserved():
+    from sentrix.application.memories.daily_recaps import parse_recap
+
+    assert parse_recap("title: 公园回顾\nsummary: 记录“公园读书”，没有猜测地面材质。") == (
+        "公园回顾",
+        "记录“公园读书”，没有猜测地面材质。",
+    )
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", "{}", '{"title":"a","summary":"未转义"引号"}', "一些描述"])
+def test_bad_recap_is_not_guessed_or_published(raw):
+    from sentrix.application.memories.daily_recaps import parse_recap
+
+    with pytest.raises(ValueError):
+        parse_recap(raw)
+
+
+def test_native_schema_and_bounded_format_retry(db):
+    add(db, "schema")
+
+    class Structured:
+        calls = 0
+
+        def complete_structured(self, messages, tools, *, response_format, chat_template_kwargs=None):
+            self.calls += 1
+            assert response_format["json_schema"]["strict"]
+            return ModelReply(
+                content='{"title":"坏格式"}' if self.calls == 1 else '{"title":"公园","summary":"公园散步。"}'
+            )
+
+    model = Structured()
+    assert BuildDailyRecaps(SqliteDailyRecaps(db), model).execute("s")["completed"] == 1
+    assert model.calls == 2
+
+
+def test_finalize_preserves_complete_event_revision(db):
+    from sentrix.application.memories.summarize_event import SummarizeEvent
+    from sentrix.infrastructure.persistence.repositories.events import SqliteEventRepository
+
+    events = SqliteEventRepository(db)
+    eid = SqlitePhotoEvents(db).assign(add(db, "event_done"))
+    done = events.apply_summary(
+        eid, title="公园散步", summary="公园活动。", activity="散步", event_type="活动"
+    )
+    model = Model(fail=True)
+    summarizer = SummarizeEvent(
+        events=events,
+        observations=SqliteObservationRepository(db),
+        assets=SqliteAssetRepository(db),
+        model=model,
+    )
+    assert summarizer.execute_if_pending(eid).revision == done.revision
+    assert model.calls == 0

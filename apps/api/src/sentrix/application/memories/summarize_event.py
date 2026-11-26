@@ -243,6 +243,15 @@ class SummarizeEvent:
         self._model = model
         self._generation_guard = generation_guard
 
+    def execute_if_pending(self, event_id: str) -> EventRecord:
+        """Recovery preserves already published summaries and their evidence revisions."""
+        event = self._events.get(event_id)
+        if event is None:
+            raise KeyError(event_id)
+        if event.summary.strip() and event.title.strip() and event.title not in PLACEHOLDER_TITLES:
+            return event
+        return self.execute(event_id)
+
     def execute(self, event_id: str) -> EventRecord:
         event = self._events.get(event_id)
         if event is None:

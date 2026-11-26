@@ -466,10 +466,13 @@ def _execute_pipeline(
 ) -> PipelineProcessResponse:
     """同步执行关键帧、记忆构建和图构建，并返回逐阶段耗时。"""
     total_started = time.perf_counter()
+    summarizer = _summarize_event(container)
     pipeline = ProcessAlbumPipeline(
         importer=build_import_assets(container, observe=True),
         assets=container.asset_repository,
-        summarize_event=_summarize_event(container).execute,
+        summarize_event=(
+            summarizer.execute_if_pending if finalize_only or resume_interrupted else summarizer.execute
+        ),
         workers=container.settings.album_workers,
     )
     existing_event_ids = (
