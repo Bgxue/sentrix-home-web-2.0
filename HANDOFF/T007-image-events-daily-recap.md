@@ -27,3 +27,9 @@
 进度读recovery_status.json/full_status.json及SQLite daily_recaps。最近554/625已完成（修复后2条），70pending/1running，暂无新失败。大日期需多次分批调用，不把多次daily_recap_calls误当同一任务重复执行。完成625后控制器验证FK、integrity及来源数量、GET有效Recap，再启动581题reuse QA，成功后17题Hard复用同scope。
 
 repair-source-invariants.json已核验assets3759、observations3759、face_instances753全行哈希与备份完全一致。不得恢复旧487人物QA。原full失败记录4323e6仍保留；新QA run尚未创建，创建后读recovery_status.json.main_run_id，不误报QA已开始。
+
+### 2026-11-26 QA恢复
+
+14:45核625/625Recap完成，finalize无failures，但直接reuse遭400 selected scope has an incomplete build。使用已有resume API finish_incomplete_build=true+product_build_revision=10edf3b9，经原3759检查点恢复构建状态。新run=20261126-144903-atm-image-events-full-current-resume-afa725，原scope不变，当前pipeline_processing校验后自动QA。
+
+新增最小修复：reuse只检查同scope最新构建记录；新成功恢复可以替代旧incomplete，新incomplete仍不得回退旧ready。92项suites测试通过。活动8775暂不切换，补丁待该主集运行完成且API空闲后部署到独立代码副本，只重启PhotoBench，再起17题Hard。原产品8195继续10edf3b9。旧RunStore.load_entry协议mypy报错仍存在，与本次修改无关。

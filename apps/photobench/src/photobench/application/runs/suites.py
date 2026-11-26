@@ -396,13 +396,18 @@ class RunSuites:
         )
         if mode == "reuse":
             builds = [
-                entry.get("scope_build")
+                entry
                 for entry in self._index.entries()
-                if entry.get("scope_id") == existing_scope_id and entry.get("scope_build")
+                if entry.get("scope_id") == existing_scope_id and isinstance(entry.get("scope_build"), dict)
             ]
-            for build in builds:
-                if not isinstance(build, dict):
-                    continue
+            # A successful recovery supersedes the original incomplete checkpoint.
+            # Conversely, a newer incomplete build must never fall back to an old ready one.
+            if builds:
+                latest = max(
+                    builds,
+                    key=lambda entry: (str(entry.get("created_at") or ""), str(entry.get("run_id") or "")),
+                )
+                build = latest["scope_build"]
                 if build.get("status") != "ready":
                     raise InvalidRequestError("selected scope has an incomplete build")
                 if build.get("embedding") is not None and build["embedding"] != connection.get("embedding"):
@@ -2297,14 +2302,12 @@ class RunSuites:
             indexed = isinstance(self._store, RunListViews)
             if lock is None:
                 detached = (
-                    copy.deepcopy(self._live_list_entry(state.data))
-                    if indexed else copy.deepcopy(state.data)
+                    copy.deepcopy(self._live_list_entry(state.data)) if indexed else copy.deepcopy(state.data)
                 )
             elif lock.acquire(blocking=False):
                 try:
                     detached = (
-                        copy.deepcopy(self._live_list_entry(state.data))
-                        if indexed else state.snapshot()
+                        copy.deepcopy(self._live_list_entry(state.data)) if indexed else state.snapshot()
                     )
                 finally:
                     lock.release()
